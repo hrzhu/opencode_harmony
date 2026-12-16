@@ -1,0 +1,786 @@
+\# Opencode Remote（v1.0）产品需求文档（PRD）
+
+
+
+> \*\*应用名称\*\*：Opencode Remote（桌面图标名与系统应用名统一）
+
+> \*\*文档状态\*\*：v1.0.1 基线定稿（面向 Antigravity AI 编码执行）
+
+> \*\*移植参考\*\*：`https://github.com/anomalyco/opencode-mobile/tree/android/v0.9.9`
+
+> \*\*开发环境与版本\*\*：Windows + DevEco Studio 26.0.1 ｜ `targetSdkVersion: 6.0.1(26)` ｜ `compatibleSdkVersion: 6.0.0(20)`（最低支持鸿蒙 API 20）
+
+> \*\*设备范围\*\*：v1 仅手机端（`deviceTypes: \["phone"]`），兼顾折叠屏展开态安全适配，预留后续平板双栏扩展能力
+
+
+
+\---
+
+
+
+\## 1. AI 编码协同与工程纪律（Antigravity 必读）
+
+
+
+本章节为强制执行规则，编码 Agent（Antigravity）在规划、写码、重构、提交及验收全流程必须严格遵守。
+
+
+
+\### 1.1 必选参考 Skill 与调用规范
+
+
+
+本项目根目录 `.agent/skills/` 中已预置以下两套技能库，编码前必须先检索并遵循其规范：
+
+
+
+1\. \*\*HarmonyOS NEXT API 技能库\*\*：`https://github.com/linhay/harmony-next.skills`（`harmony-next`）
+
+&#x20;  \* 覆盖 HarmonyOS NEXT API 12–26 的离线 ArkTS/ArkUI/NDK 接口参考与构建调试规范，严禁凭模型记忆臆造模块名、枚举值或过时 API。
+
+&#x20;  \* 查阅 API 时遵守渐进式检索路径：`SKILL.md` -> `KITS.md` / `TASK\_MAP.md` -> `INDEX.md` / `JsEtsAPIReference/INDEX.md`，命中后再读取对应的目标文档确认接口签名与 API 20 可用性。
+
+&#x20;  \* 凡涉及高于 API 20 引入的接口，必须替换为 API 20 等价能力，或使用 `canIUse` 做运行时降级保护，严禁关闭 DevEco Studio 的高版本 API 兼容性检查。
+
+2\. \*\*HarmonyOS UI 与动效设计技能库\*\*：`https://github.com/dososo/HarmonyOS-Design`
+
+&#x20;  \* \*\*界面与交互实现\*\*：遵循主技能 `harmonyos-design`，优先复用鸿蒙系统原生控件交互、语义色值与转场能力，禁止直接照搬 Android Material 3 动效曲线或硬编码固定宽高。
+
+&#x20;  \* \*\*动效与手感规范\*\*：涉及列表阻尼、抽屉展开、审批卡弹出等动效时参考 `harmonyos-motion-vocabulary`，确保动画可打断、不以高频布局属性驱动重排，并严守\*\*异步状态真实性\*\*（网络或本地写盘未确认前禁止提前展示成功态）。
+
+&#x20;  \* \*\*阶段交付审视\*\*：每完成一个核心 UI 页面，必须按 `review-harmonyos-design` 及其规则库做只读审视（重点排查异步状态真实性、无障碍 `accessibilityText`、深色模式与窗口宽度适配）。
+
+
+
+\### 1.2 Git 版本管理与提交信息规范
+
+
+
+\* 项目在 Windows 环境下开发，全流程使用 Git 管理，统一使用 UTF-8 编码与 LF 换行符，按原子功能/模块拆分提交，禁止跨阶段打包成单一巨型提交。
+
+\* 仓库 `.gitignore` 必须忽略 `.agent/`、`build/`、`oh\_modules/`、`.hvigor/`、`.idea/`，避免技能包内嵌 `.git` 触发嵌套仓库警告。
+
+\* \*\*每一条 Git Commit Message 必须明确标注本次编码所使用的具体 AI 模型名称\*\*，格式如下：
+
+
+
+```text
+
+<type>(<scope>): <简明中文或英文变更描述> \[Model: <具体模型名>]
+
+
+
+\- 变更要点 1
+
+\- 变更要点 2
+
+\- PRD 同步：已更新 PRD.md 第 X.X 节 / 无需求变更
+
+
+
+Model: <具体模型名>
+
+```
+
+
+
+\* \*\*`<type>` 允许值\*\*：`feat`、`fix`、`refactor`、`perf`、`style`、`test`、`docs`、`chore`。
+
+\* \*\*`<scope>` 建议值\*\*：`core\_model`、`core\_net`、`pair`、`chat`、`diff`、`settings`、`nav`、`prd`。
+
+\* \*\*示例\*\*：
+
+
+
+```text
+
+feat(core\_net): 实现基于 RCP WriteStream 的 SSE 增量流式解析器 \[Model: Claude-Sonnet-4.5]
+
+
+
+\- 新增 SseStreamParser 处理 UTF-8 跨分片解码与 \\r\\n 跨包换行
+
+\- 新增 RcpSseTransport 与 LanAddressGuard 私网校验
+
+\- PRD 同步：无需求变更
+
+
+
+Model: Claude-Sonnet-4.5
+
+```
+
+
+
+\### 1.3 文档与代码同步铁律（Living PRD）
+
+
+
+\* 开发中途如因服务端协议差异、API 20 限制、体验优化或新增功能而\*\*调整架构、修改交互、增删功能或变更字段定义\*\*，必须在编码的同时同步更新本 `PRD.md` 对应章节，并在文末 \*\*第 10 章《需求变更记录》\*\* 追加一条记录（注明日期、变更摘要、影响模块与执行模型）。
+
+\* 文档更新应与对应代码改动落在同一次 Git 提交（或紧随其后的 `docs(prd)` 提交）中，确保 `PRD.md` 始终与主分支代码严格一致。
+
+
+
+\---
+
+
+
+\## 2. 产品定位、边界与范围
+
+
+
+\### 2.1 产品概述
+
+
+
+\*\*Opencode Remote\*\* 是开源自托管开发工具 OpenCode（`opencode serve` / `opencode pair`）的鸿蒙原生局域网移动端客户端。用户在电脑端局域网内运行 OpenCode 服务端后，可通过鸿蒙手机扫码配对、局域网 mDNS 自动发现或手动输入内网地址直连，实现会话管理、流式对话查看、高风险工具权限审批及代码变更 Diff 审查。
+
+
+
+\### 2.2 纯局域网架构约束
+
+
+
+v1 严格限定为\*\*纯局域网客户端\*\*，从架构层守住以下约束：
+
+
+
+1\. \*\*私网地址强白名单（`LanAddressGuard`）\*\*：应用内所有网络入口（二维码解析、手动输入、mDNS 解析、并发探测、REST 与 SSE 客户端）均必须通过 `LanAddressGuard` 校验，\*\*仅放行私有局域网与本地地址\*\*：
+
+&#x20;  \* IPv4：`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`127.0.0.0/8`（扫码场景若仅包含回环地址 `127.0.0.1`/`localhost`，需拦截并提示电脑端改监听 `0.0.0.0`）
+
+&#x20;  \* IPv6：`::1`、`fe80::/10`、`fc00::/7`
+
+&#x20;  \* 局域网主机名：`localhost`、`\*.local`
+
+&#x20;  \* 任何公网 IP、公网域名或 `--remote` 隧道地址一律在本地拦截并给出清晰提示。
+
+2\. \*\*零公网流量与零第三方云 SDK\*\*：严禁集成 Push Kit、崩溃上报、数据分析、云端更新检查、公网中继（`relay/`）或外链资源加载。运行时真机抓包必须保证 \*\*0 公网 DNS 解析、0 公网 TCP/UDP 连接\*\*。
+
+3\. \*\*无离线演示模式\*\*：不在正式包中添加 Mock 演示模式或模拟对话剧本，保持产品纯粹的局域网客户端定位；做好未连接态的引导与排错说明。
+
+
+
+\### 2.3 v1.0 范围界定
+
+
+
+| 类别 | v1.0 明确包含（In-Scope） | 明确延后至 v1.1+ / v2（Out-of-Scope） |
+
+| :--- | :--- | :--- |
+
+| \*\*连接与发现\*\* | Scan Kit 扫码配对、mDNS 局域网发现、多网卡私网并发探测、手动输入、HTTP Basic Auth / 配对令牌存储、多主机档案管理 | 公网隧道（`--remote`）、中继推送（`relay/`）、多服务器同时保活 |
+
+| \*\*会话与对话\*\* | 会话列表与新建、异步发送文本与基础 `/` 命令、中断生成、33ms 合帧块级增量 Markdown 渲染、代码块高亮、工具执行状态卡 | `@` 仓库文件模糊补全、图片附件上传、语音对话、消息内嵌浏览器预览 |
+
+| \*\*权限与审查\*\* | 非阻塞底部 `permission.asked` 并发审批队列、多端 `permission.replied` 自动消除、扁平虚拟化行级 Unified Diff 查看器 | 完整代码仓库文件树浏览器、行内代码编辑 |
+
+| \*\*设备与形态\*\* | 纯手机端单栏布局、折叠屏展开态安全适配、深色模式、局域网排错指南 | 平板双栏分屏适配（v1 仅预留 `Navigation` 切换开关）、离线 Demo 模式 |
+
+
+
+\---
+
+
+
+\## 3. 技术架构与工程结构
+
+
+
+\### 3.1 技术栈选型
+
+
+
+\* \*\*开发语言与范式\*\*：纯原生 ArkTS（所有模块均不启用 Native C/C++）+ ArkUI 状态管理 V2（`@ComponentV2`、`@ObservedV2`、`@Trace`、`@Monitor`、`@Param`、`@Event`、`@Local`），严禁出现 `any` 与未类型化的动态反射。
+
+\* \*\*路由架构\*\*：系统 `Navigation` + `NavPathStack` + `route\_map.json` 系统路由表。v1 显式锁定 `NavigationMode.Stack`（手机单栏），通过 `AppNavigator.ENABLE\_SPLIT\_LAYOUT = false` 为后续平板双栏升级预留零重构开关。
+
+\* \*\*鸿蒙系统 Kit 映射\*\*：
+
+&#x20; \* REST \& SSE：`@kit.RemoteCommunicationKit`（RCP）
+
+&#x20; \* mDNS 与网络监听：`@kit.NetworkKit`（`mdns`、`connection`）
+
+&#x20; \* 二维码扫描：`@kit.ScanKit`（`scanBarcode.startScanForResult` 系统默认界面）
+
+&#x20; \* 敏感凭据存储：`@kit.AssetStoreKit`（硬件级关键资产存储）
+
+&#x20; \* 服务器档案持久化：`@kit.ArkData`（`relationalStore`）
+
+
+
+\### 3.2 Stage 三模块目录结构与依赖规则
+
+
+
+严格保持单向依赖：\*\*`entry`（HAP）-> `core\_net`（HAR）-> `core\_model`（HAR）\*\*，禁止循环依赖或逆向引用；所有 HAR 模块均为纯 ArkTS 静态库（不开启 `Enable native`）。
+
+
+
+```text
+
+OpencodeRemote/
+
+├── PRD.md                                  # 本产品需求文档（随代码实时同步更新）
+
+├── build-profile.json5                     # targetSdkVersion: 6.0.1(26), compatibleSdkVersion: 6.0.0(20)
+
+├── oh-package.json5
+
+├── AppScope/
+
+│   ├── app.json5                           # app.label -> $string:app\_name
+
+│   └── resources/base/element/string.json  # app\_name = "Opencode Remote"
+
+├── core\_model/                             # \[HAR] 纯模型、DTO 与抽象接口，零系统 Kit 依赖
+
+│   ├── oh-package.json5
+
+│   └── src/main/ets/
+
+│       ├── client/IOpenCodeClient.ets
+
+│       ├── dto/OpenCodeDtos.ets
+
+│       └── store/ServerProfile.ets
+
+├── core\_net/                               # \[HAR] 局域网安全校验、RCP、SSE、并发探测与安全存储
+
+│   ├── oh-package.json5                    # 依赖 core\_model
+
+│   └── src/main/ets/
+
+│       ├── guard/LanAddressGuard.ets
+
+│       ├── security/CredentialVault.ets
+
+│       ├── probe/LanEndpointProber.ets
+
+│       ├── sse/
+
+│       │   ├── SseStreamParser.ets
+
+│       │   ├── RcpSseTransport.ets
+
+│       │   └── SseConnectionManager.ets
+
+│       └── client/
+
+│           ├── RcpRestClient.ets
+
+│           └── LanOpenCodeClient.ets
+
+└── entry/                                  # \[HAP] 纯手机端 UI、状态编排、RDB 持久化与路由
+
+&#x20;   ├── oh-package.json5                    # 依赖 core\_model, core\_net
+
+&#x20;   └── src/main/
+
+&#x20;       ├── module.json5                    # deviceTypes: \["phone"], 仅 2 个最小权限, routerMap
+
+&#x20;       ├── resources/
+
+&#x20;       │   ├── base/
+
+&#x20;       │   │   ├── element/string.json     # EntryAbility\_label = "Opencode Remote"
+
+&#x20;       │   │   └── profile/
+
+&#x20;       │   │       ├── main\_pages.json     # 仅包含 pages/Index
+
+&#x20;       │   │       ├── route\_map.json      # Navigation 路由映射表
+
+&#x20;       │   │       └── network\_config.json # 局域网明文 HTTP 放行（系统自动加载）
+
+&#x20;       │   ├── zh\_CN/element/string.json   # EntryAbility\_label = "Opencode Remote"
+
+&#x20;       │   └── en\_US/element/string.json   # EntryAbility\_label = "Opencode Remote"
+
+&#x20;       └── ets/
+
+&#x20;           ├── entryability/EntryAbility.ets
+
+&#x20;           ├── app/AppSessionHost.ets
+
+&#x20;           ├── storage/ServerProfileStore.ets
+
+&#x20;           ├── navigation/
+
+&#x20;           │   ├── RouteNames.ets
+
+&#x20;           │   └── AppNavigator.ets
+
+&#x20;           ├── feature\_pair/
+
+&#x20;           │   ├── scan/PairingQrScanner.ets
+
+&#x20;           │   └── discovery/LanMdnsDiscoverer.ets
+
+&#x20;           ├── feature\_chat/
+
+&#x20;           │   ├── stream/DeltaBatcher.ets
+
+&#x20;           │   ├── markdown/
+
+&#x20;           │   │   ├── MarkdownModel.ets
+
+&#x20;           │   │   └── IncrementalMarkdownEngine.ets
+
+&#x20;           │   ├── ui/
+
+&#x20;           │   │   ├── TranscriptDataSource.ets
+
+&#x20;           │   │   ├── MarkdownBlockView.ets
+
+&#x20;           │   │   └── TranscriptListView.ets
+
+&#x20;           │   └── permission/
+
+&#x20;           │       ├── PermissionQueueStore.ets
+
+&#x20;           │       └── PermissionApprovalDock.ets
+
+&#x20;           ├── feature\_diff/
+
+&#x20;           │   ├── parser/UnifiedDiffParser.ets
+
+&#x20;           │   └── ui/
+
+&#x20;           │       ├── DiffListDataSource.ets
+
+&#x20;           │       └── DiffViewer.ets
+
+&#x20;           └── pages/
+
+&#x20;               ├── Index.ets               # Navigation 根容器：会话列表 / 未连接引导
+
+&#x20;               ├── ConnectPage.ets         # 扫码 / mDNS / 手动输入 / 已保存主机
+
+&#x20;               ├── ChatPage.ets            # 流式对话 + 底部权限审批停靠卡 + 输入栏
+
+&#x20;               ├── DiffPage.ets            # 行级代码变更审查
+
+&#x20;               └── SettingsPage.ets        # 连接管理、局域网排错指南与本地数据说明
+
+```
+
+
+
+\### 3.3 应用名称、最小权限与网络配置规范
+
+
+
+1\. \*\*应用名称资源统一\*\*：
+
+&#x20;  \* `AppScope/resources/base/element/string.json` 中 `app\_name` 设为 `Opencode Remote`（若存在 `zh\_CN` / `en\_US` 同步设置）。
+
+&#x20;  \* `entry/src/main/resources/{base,zh\_CN,en\_US}/element/string.json` 中 `EntryAbility\_label` 统一设为 `Opencode Remote`。
+
+2\. \*\*权限清单（`entry/src/main/module.json5`）\*\*：全应用仅声明 \*\*2 个 `system\_grant` 基础网络权限\*\*，零 `user\_grant` 动态弹窗：
+
+&#x20;  \* `ohos.permission.INTERNET`（局域网 RCP 通信与 mDNS 发现）
+
+&#x20;  \* `ohos.permission.GET\_NETWORK\_INFO`（`connection.createNetConnection()` 断网重连监听与本机 IPv4 子网读取）
+
+&#x20;  \* \*\*禁止声明\*\*：`CAMERA`（Scan Kit 默认界面托管相机）、`STORE\_PERSISTENT\_DATA`（Asset Store 不开持久化）、`LOCATION`、`GET\_WIFI\_INFO`、存储或相册权限。
+
+3\. \*\*明文传输配置（`entry/src/main/resources/base/profile/network\_config.json`）\*\*：
+
+&#x20;  \* 系统 Network Kit / RCP 会自动读取该固定路径，\*\*不要\*\*在 `module.json5` 中添加额外 `metadata` 引用。
+
+&#x20;  \* 配置 `base-config.cleartextTrafficPermitted: true` 以支持局域网动态私网 IP 的明文 HTTP，同时由代码层 `LanAddressGuard` 兜底拦截一切公网访问。
+
+4\. \*\*软键盘避让\*\*：在 `EntryAbility.onWindowStageCreate` 中启用 `KeyboardAvoidMode.RESIZE`，确保弹出软键盘时底部输入框与权限审批卡自动上推，不遮挡最新流式输出。
+
+
+
+\---
+
+
+
+\## 4. OpenCode 服务端协议与网络层需求
+
+
+
+\### 4.1 核心 REST 端点映射
+
+
+
+所有请求按需注入 `Authorization` 头及可选工作区头 `x-opencode-directory`。底层 `RcpRestClient` 预留 `apiPrefix`（默认 `""`，兼容未来带 `/api` 前缀的服务端变体）。
+
+
+
+| 编号 | 端点 | 用途与关键契约 |
+
+| :--- | :--- | :--- |
+
+| API-01 | `GET /global/health` | 连通性与版本探测；`200` 正常，`401` 视为在线但需鉴权 |
+
+| API-02 | `GET /session` | 拉取会话列表，按 `time.updated` 倒序展示 |
+
+| API-03 | `POST /session` | 创建新会话（请求体 `{ title?, parentID? }`） |
+
+| API-04 | `GET /session/status` | 批量获取各会话 `idle / busy / retry` 运行态 |
+
+| API-05 | `GET /session/:id/message` | 拉取会话完整历史消息与 Parts 快照（水合与重连对账用） |
+
+| API-06 | `POST /session/:id/prompt\_async` | 异步发送指令（`{ parts: \[{ type: 'text', text }] }`），返回 `204`，杜绝长同步超时 |
+
+| API-07 | `POST /session/:id/abort` | 中断正在生成的会话任务 |
+
+| API-08 | `GET /session/:id/diff` | 获取会话代码变更列表（兼容 `diff`/`patch` 及 `before`/`after` 降级） |
+
+| API-09 | `GET /permission` | 拉取服务端所有待处理权限请求（前台重连对账防遗漏） |
+
+| API-10 | `POST /permission/:requestID/reply` | 提交权限决策（请求体 `{ reply: 'once' \\| 'always' \\| 'reject', message? }`） |
+
+
+
+\### 4.2 SSE 流式传输、UTF-8 跨分片与重连机制
+
+
+
+1\. \*\*零内存缓冲流式接收（`RcpSseTransport`）\*\*：
+
+&#x20;  \* 必须通过 `request.destination = { kind: 'stream', stream: writeStream }` 接收二进制分片，严禁将整个长连接缓存到 `response.body` 引发 OOM。
+
+&#x20;  \* 超时配置：`connectMs: 10000`、`transferMs: 0`（关闭总传输超时）、`inactivityMs: 45000`（配合服务端心跳检测 TCP 半开假死）。
+
+&#x20;  \* 鉴权错误（HTTP `401` / `403` / `404`）标记为致命错误并停止退避重试，通知 UI 引导重新配对或更新密码。
+
+2\. \*\*增量解析器（`SseStreamParser`）\*\*：
+
+&#x20;  \* 单连接复用同一个 `util.TextDecoder.create('utf-8', { ignoreBOM: true })`，每次分片调用 `decodeToString(u8, { stream: true })`，彻底消除中文/Emoji 跨 TCP 包乱码。
+
+&#x20;  \* 正确处理跨分片 `\\r\\n` 换行、多行 `data:` 拼接、`:` 注释心跳行、`id:`（缓存 `Last-Event-ID`）与 `retry:` 字段。
+
+&#x20;  \* 兼容 `/event`（`{ type, properties }`）与 `/global/event`（`{ directory, payload }`）两种包裹结构；文本增量同时消费 `message.part.delta` 主通道和 `message.part.updated` 长度差分兜底通道。
+
+3\. \*\*前后台切换与网络感知重连（`SseConnectionManager`）\*\*：
+
+&#x20;  \* 在 `EntryAbility.onCreate` 绑定进程级 `ApplicationContext.on('applicationStateChange')` 与 `connection.createNetConnection()`。
+
+&#x20;  \* \*\*切后台\*\*：启动 \*\*5 秒宽限期\*\*；宽限期内切回前台不断链，仅做轻量对账；超过 5 秒主动 `abort()` 挂起连接进入 `SUSPENDED\_BACKGROUND` 状态节省电量。
+
+&#x20;  \* \*\*回前台 / 断线重连\*\*：立刻重置退避计数发起建链；连接恢复后触发 `onReconcileNeeded`，执行单飞对账（并发拉取 `GET /session`、`GET /permission` 与当前活跃会话 `GET /session/:id/message`）弥补断线窗口事件缺失。
+
+&#x20;  \* \*\*退避策略\*\*：带随机抖动（0–500ms）的指数退避，初始 1000ms，上限 30000ms；无网络时暂停计时器等待 `netAvailable` 唤醒。
+
+
+
+\---
+
+
+
+\## 5. 功能模块详细需求
+
+
+
+\### 5.1 FR-01：局域网连接、配对与发现（`ConnectPage`）
+
+
+
+\* \*\*入口 1：Scan Kit 扫码配对（`PairingQrScanner`）\*\*
+
+&#x20; \* 调用 `scanBarcode.startScanForResult`（`scanTypes: \[QR\_CODE]`、`enableAlbum: true`），支持从相册识别电脑端截图二维码。
+
+&#x20; \* 兼容三种载荷格式：OpenCode JSON（`{"code":"...","urls":\[...]}`）、`/auth/connect/<code>` 直连 URL、纯局域网 Base URL。
+
+&#x20; \* 识别三类异常并给出明确反馈：用户取消静默返回；仅含 `127.0.0.1`/`localhost` 提示电脑端执行 `opencode service set hostname 0.0.0.0`；含公网地址提示“当前版本仅支持局域网私网连接，已拦截公网地址”。
+
+\* \*\*入口 2：mDNS 局域网自动发现（`LanMdnsDiscoverer`）\*\*
+
+&#x20; \* 仅在 `ConnectPage` 处于前台（`onShown`）时启动监听 `\_http.\_tcp`，离开页面（`onHidden` / `onWillDisappear`）立刻 `stopSearchingMDNS()`。
+
+&#x20; \* 采用“名称含 `opencode` 初筛 -> 串行队列 `mdns.resolveLocalService` -> `LanAddressGuard` 私网校验 -> 静默单点 `/global/health` 验真并展示 RTT（ms）”流程，过滤局域网其他设备。
+
+\* \*\*多网卡并发竞速探测（`LanEndpointProber`）\*\*
+
+&#x20; \* 先用本机 IPv4 子网做亲和度排序：同 `/24` 网段（+100）-> `192.168.\*`（+60）-> `10.\*`（+50）-> `.local`（+30）-> 其他 `172.16–31.\*`（+20）-> IPv6（+5）-> Docker 默认网桥 `172.17.\*`（-20）。
+
+&#x20; \* \*\*只读探测与单次配对严格解耦\*\*：仅对 `GET /global/health` 并发竞速（`connectMs: 1800`、`transferMs: 2500`），首个返回 `200` 或 `401` 的地址胜出并立即取消其余在途请求；确定唯一胜出地址后再单通道提交一次性配对码（防止多网卡双通冲废单次有效的 `code`）。
+
+\* \*\*入口 3：手动输入与 401 鉴权承接\*\*
+
+&#x20; \* 支持折叠展开手动填写局域网地址、备注名、可选工作区目录及 Basic Auth 用户名/密码（默认用户名 `opencode`）。
+
+&#x20; \* 扫码或点击 mDNS 主机命中 `401` 且本地无已存凭据时，自动回填地址、展开手动表单并提示补输密码；密码落盘后立刻清空组件内存明文。
+
+\* \*\*入口 4：已保存主机档案（`ServerProfileStore`）\*\*
+
+&#x20; \* 基于 `@kit.ArkData` `relationalStore`（`SecurityLevel.S1`）按归一化 `base\_url` 幂等存储，复用同一 `serverId` 防止安全区凭据键分裂。
+
+&#x20; \* 支持点击一键重连与删除；删除主机时必须级联调用 `CredentialVault.remove(serverId)` 清除硬件安全区密钥。
+
+&#x20; \* 探测全失败时输出结构化排错提示（确认同 Wi-Fi / 电脑监听 `0.0.0.0` / 防火墙放行端口）。
+
+
+
+\### 5.2 FR-02：硬件级凭据安全存储（`CredentialVault`）
+
+
+
+\* 基于 `@kit.AssetStoreKit` 按 `opencode:cred:v1:<serverId>` 别名存储序列化后的极简凭据 JSON（长度严格小于 1024 字节）。
+
+\* 固定配置：`ACCESSIBILITY = DEVICE\_FIRST\_UNLOCKED`、`CONFLICT\_RESOLUTION = OVERWRITE`、\*\*不设置 `IS\_PERSISTENT`\*\*（卸载 App 自动销毁且零额外权限）。
+
+\* 对外直接提供 `buildAuthHeader(serverId)`，避免密码明文在 ViewModel、UI 与 `hilog` 中传播；严禁在任何日志中打印凭据或 `Authorization` 头。
+
+
+
+\### 5.3 FR-03：首页会话管理与全局状态中枢（`Index` \& `AppSessionHost`）
+
+
+
+\* \*\*顶部标题\*\*：导航栏主标题为 `Opencode Remote`。
+
+\* \*\*冷启动静默重连\*\*：`EntryAbility.onCreate` 初始化 `AppSessionHost` 与 `ServerProfileStore`，若存在最近连接主机则后台静默发起连接；失败时不弹阻断窗，在首页展示未连接/重连提示。
+
+\* \*\*未连接态完整性\*\*：无活动服务器时展示清晰的连接引导（主按钮跳转 `ConnectPage`，次按钮直达《局域网连接与排错说明》），无空屏、无失效按钮。
+
+\* \*\*会话列表\*\*：展示会话标题、工作区目录、运行中（`busy`）标识，支持下拉刷新与右上角新建会话/切换主机/设置入口。
+
+\* \*\*跨会话权限提醒条\*\*：若全局 `PermissionQueueStore` 存在待审批项，首页顶部常驻醒目提醒条，点击直达对应会话处理。
+
+\* \*\*防串台与单飞对账\*\*：切换会话采用递增 `sessionLoadEpoch` 丢弃慢返回的旧会话响应；重连对账采用 `reconciling` 单飞锁 + 200ms 合并防抖。
+
+
+
+\### 5.4 FR-04：流式对话与块级增量 Markdown 渲染（`ChatPage`）
+
+
+
+\* \*\*33ms Token 合帧器（`DeltaBatcher`）\*\*：
+
+&#x20; \* 高频 `message.text.delta` 按 `messageId:partId` 在纯 Map 中拼接，每 33ms 批量提交一次，将 UI 刷新压至 30fps。
+
+&#x20; \* 遇到 `permission.asked`、`tool.updated`、`session.status` 等控制事件前必须先执行 `flushNow()`，保证“文本说明先于工具卡与审批卡”的因果顺序。
+
+\* \*\*块级增量解析引擎（`PartMarkdownStream`）\*\*：
+
+&#x20; \* 将消息扁平拆分为独立的 `@ObservedV2` `MarkdownBlockItem`（`USER\_MESSAGE`、`TOOL\_CARD`、`HEADING`、`PARAGRAPH`、`QUOTE`、`LIST\_ITEM`、`CODE\_BLOCK`）。
+
+&#x20; \* 历史闭合块标记 `finalized = true` 后彻底冻结，流式吐字仅原地修改最后一个活跃块的 `@Trace` 字段，单帧解析复杂度保持 $O(\\text{tail})$。
+
+&#x20; \* 支持粗体、斜体、行内代码等行内语法（未闭合标记流式降级为普通文本防闪烁）；代码块引入 `previewLine` 承接未换行尾行避免重复拼接。
+
+\* \*\*虚拟化列表与代码块渲染（`TranscriptListView` \& `CodeBlockView`）\*\*：
+
+&#x20; \* 使用 `List` + `LazyForEach`（或 V2 `Repeat.virtualScroll`），Key 严格固定为不可变 `blockId`（严禁拼入 `rawText` 或 `version` 导致每帧重建 `ListItem`）。
+
+&#x20; \* 代码块使用 `TextController + MutableStyledString` 渲染单节点语法高亮（禁止为每个词法 Token 创建独立 `Span`），顶部显示语言名与“复制 / 生成中...”状态，支持横向滚动与一键复制。
+
+&#x20; \* \*\*智能贴底滚动\*\*：在底部时随 `streamTick` 无动画贴底；用户手指向上滑动离开最后 2 块立即解锁贴底，右下角浮现“回到底部”按钮。
+
+\* \*\*底部输入栏\*\*：支持多行文本与 `/` 斜杠命令输入；发送时乐观插入用户气泡，服务端返回前显示真实运行状态；会话处于 `busy` 时提供一键“停止生成”按钮触发 `abort`。
+
+
+
+\### 5.5 FR-05：并发权限审批队列（`PermissionQueueStore` \& `PermissionApprovalDock`）
+
+
+
+\* \*\*非阻塞停靠布局\*\*：停靠在 `ChatPage` 输入框正上方（严禁使用全屏模态弹窗遮挡上方对话与代码上下文）。
+
+\* \*\*并发排队与翻页\*\*：按 `request.id` 幂等去重入队，多条并发请求展示 `1 / N` 前后翻页器；当待审批请求来自后台子 Agent 或其他会话时，显示“来自其他会话 · 点击查看”直达跳转标签。
+
+\* \*\*风险分级与防误触\*\*：对 `bash` / `shell` / `external\_directory` 标示高风险警示色；待执行命令/路径放入限高可滚动等宽预览区支持复制；点击“始终允许”前增加轻二次确认防单手误触。
+
+\* \*\*异步真实性与多端同步\*\*：点击“仅本次允许 / 始终允许 / 拒绝”后按钮立刻置灰进入“提交中...”状态（防连点），成功才出队，失败保留卡片并展示内联错误可原地重试；收到 SSE `permission.replied` 或重连对账发现电脑端已处理时自动消除。
+
+
+
+\### 5.6 FR-06：行级 Unified Diff 代码审查（`DiffPage`）
+
+
+
+\* \*\*一维扁平化解析（`UnifiedDiffParser`）\*\*：将多文件 `FileDiffItem\[]` 拍平为单一 `DiffRowItem\[]`（`FILE\_HEADER`、`HUNK\_HEADER`、`ADD`、`DELETE`、`CONTEXT`、`META`），禁止双层嵌套列表破坏虚拟化。
+
+\* \*\*性能与折叠保护\*\*：
+
+&#x20; \* `LazyForEach` 设置 `cachedCount(16)`，双列定宽行号槽（旧行号 | 新行号）+ 等宽代码文本。
+
+&#x20; \* 点击文件头即时折叠/展开该文件；变更文件大于 8 个时，自动默认折叠超过 200 行的大文件；单文件超过 3000 行截断首屏前 300 行并提供“展开全文”开关（超大文本丢入 `taskpool` 子线程解析防主线程卡顿）。
+
+&#x20; \* 提供“自动换行 / 横向同步滚动”切换：横向模式通过在 `List` 外层包单个 `Scroll(Horizontal)` 实现整页联动平移，禁止在每一行内单独放横向 `Scroll`。
+
+
+
+\### 5.7 FR-07：设置、局域网排错与本地数据说明（`SettingsPage`）
+
+
+
+\* \*\*连接状态卡片\*\*：展示当前连接的局域网主机名、私网 URL、SSE 实时连接态，提供“切换主机”和“断开连接”操作。
+
+\* \*\*内置《局域网连接与排错指南》\*\*：静态内置步骤卡片，涵盖：
+
+&#x20; 1. 电脑端启动命令示例（`opencode serve --hostname 0.0.0.0 --mdns` / `opencode pair`）
+
+&#x20; 2. 确保手机与电脑处于同一局域网 Wi-Fi 且关闭路由器 AP 隔离
+
+&#x20; 3. 检查电脑系统防火墙放行 OpenCode 端口（默认 4096）
+
+&#x20; 4. 说明本应用仅允许私网局域网连接、自动拦截公网地址的机制
+
+\* \*\*本地数据说明\*\*：说明所有服务器档案与鉴权凭据仅保存在本机沙箱与硬件安全区，不向外部服务器上传任何数据，卸载应用即彻底清除。
+
+\* \*\*应用信息\*\*：应用名（`Opencode Remote`）、版本号、开源协议致谢（OpenCode）。
+
+
+
+\---
+
+
+
+\## 6. UI/UX 设计与多形态适配基线
+
+
+
+严格落地 `dososo/HarmonyOS-Design` 的设计与评审准则：
+
+
+
+1\. \*\*视觉与深色模式\*\*：优先采用系统语义色资源（如 `$r('sys.color.comp\_background\_list\_card')`、`$r('sys.color.font\_primary')`、`font\_secondary`），代码区与 Diff 区使用高对比度深色配色方案，完整支持系统浅色/深色主题自动切换。
+
+2\. \*\*折叠屏安全与响应式布局\*\*：v1 `deviceTypes` 仅包含 `\["phone"]`，同时兼容折叠屏展开态：
+
+&#x20;  \* 所有页面、列表项采用 `width('100%')` 与 `layoutWeight(1)`，严禁写死直板机像素宽度。
+
+&#x20;  \* 未连接引导区、表单区、`ConnectPage` 主体、`PermissionApprovalDock` 与输入栏施加 `constraintSize({ maxWidth: 560 })`（对话与审批卡 `maxWidth: 640`）并居中对齐，防止折叠屏展开后拉成通栏畸形排版。
+
+&#x20;  \* 不在 `module.json5` 硬锁死竖屏；草稿与队列状态保存在响应式 Store 中，保证折叠屏开合过程不断连、不丢输入草稿。
+
+3\. \*\*异步状态真实性\*\*：连接探测、发送指令、权限审批、删除主机等所有异步动作，必须展示真实进行态并禁用重复触发，仅在服务端或本地存储确认完成后才切换至最终状态。
+
+4\. \*\*无障碍可访问性\*\*：所有纯图标按钮（导航栏菜单、翻页箭头、复制图标、停止按钮）必须配置明确的 `accessibilityText`，触控热区不小于 `40vp × 40vp`。
+
+
+
+\---
+
+
+
+\## 7. 非功能性需求与性能指标
+
+
+
+| 维度 | 目标指标与验收标准 |
+
+| :--- | :--- |
+
+| \*\*流式帧率\*\* | 服务端以 80–120 tokens/s 高速输出含多个代码块的 5000 字长回复时，列表滚动与尾块更新保持流畅不卡顿（DeltaBatcher 33ms 合帧 + 历史块零重排） |
+
+| \*\*内存稳定性\*\* | 连续保持 SSE 连接运行 2 小时以上，无响应体累积泄漏（RCP `WriteStream` 零缓冲）、无 SQLite `ResultSet` 句柄泄漏 |
+
+| \*\*并发探测速度\*\* | 4 个以上网卡候选 IP（含不可达的 Docker/WSL 虚拟网桥）在局域网同网段下 2 秒内完成胜出地址定位 |
+
+| \*\*前后台恢复\*\* | 切后台 5 秒内回前台不断链；切后台 1 分钟后回前台在 2 秒内自动重连 SSE 并补齐断线期间丢失的消息与审批请求 |
+
+| \*\*包体与权限\*\* | 纯原生 ArkTS 无跨端引擎开销，仅 2 个基础网络权限，运行时零公网请求 |
+
+
+
+\---
+
+
+
+\## 8. 分阶段开发计划与验收里程碑
+
+
+
+Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测、提交合规 Git Commit（附模型名）并确认 `PRD.md` 同步后再进入下一阶段：
+
+
+
+\### Phase 1：工程基建与协议网络层（`core\_model` + `core\_net`）
+
+\* \*\*交付物\*\*：三模块 Stage 工程依赖配置、`AppScope` 与 `entry` 的 `Opencode Remote` 命名资源对齐、`module.json5`（2 权限 + `phone`）、`network\_config.json`、`route\_map.json`、`OpenCodeDtos`、`IOpenCodeClient`、`LanAddressGuard`、`CredentialVault`、`LanEndpointProber`、`SseStreamParser`、`RcpSseTransport`、`SseConnectionManager`、`RcpRestClient`、`LanOpenCodeClient`。
+
+\* \*\*验收标准\*\*：
+
+&#x20; \* 通过单元测试覆盖：`LanAddressGuard` 拦截全部公网地址；`SseStreamParser` 正确拼接跨分片 UTF-8 中文/Emoji 与跨包 `\\r\\n`；`LanEndpointProber` 正确按网段排序。
+
+&#x20; \* 真机或联调环境下成功连上局域网 `opencode serve` 并实时打印 `/event` 增量事件。
+
+
+
+\### Phase 2：状态中枢、持久化与局域网配对闭环（`entry` 连接主干）
+
+\* \*\*交付物\*\*：`EntryAbility`、`AppNavigator`、`ServerProfileStore`、`AppSessionHost`、`PairingQrScanner`、`LanMdnsDiscoverer`、`Index.ets`、`ConnectPage.ets`。
+
+\* \*\*验收标准\*\*：
+
+&#x20; \* 完成“扫码配对 / mDNS 发现 / 手动输入 -> 并发探测 -> 401 密码补录 -> AssetStoreKit 落盘 -> 首页展示会话列表 -> 冷启动静默重连”全流程。
+
+&#x20; \* 删除已保存主机后确认 RDB 与 AssetStoreKit 凭据同步清空。
+
+
+
+\### Phase 3：流式对话引擎与并发权限审批（`feature\_chat` + `ChatPage`）
+
+\* \*\*交付物\*\*：`DeltaBatcher`、`MarkdownModel`、`IncrementalMarkdownEngine`、`TranscriptDataSource`、`MarkdownBlockView`（含 `CodeBlockView`）、`TranscriptListView`、`PermissionQueueStore`、`PermissionApprovalDock`、`ChatPage.ets`。
+
+\* \*\*验收标准\*\*：
+
+&#x20; \* 高频流式输出无乱码、无闪烁、上滑翻看历史不被强拉回底。
+
+&#x20; \* 并发触发多条 `permission.asked` 可正常翻页审批；电脑端提前审批后手机端卡片自动消失；前后台切换后消息与审批状态完整对账。
+
+
+
+\### Phase 4：行级 Diff、设置排错页与质量收口（`feature\_diff` + `DiffPage` + `SettingsPage`）
+
+\* \*\*交付物\*\*：`UnifiedDiffParser`、`DiffListDataSource`、`DiffViewer`、`DiffPage.ets`、`SettingsPage.ets`。
+
+\* \*\*验收标准\*\*：
+
+&#x20; \* 500+ 行多文件 Diff 流畅滚动、支持按文件折叠与软换行/横向滚动切换。
+
+&#x20; \* 按 `review-harmonyos-design` 完成全页面 UI、深色模式、无障碍与折叠屏展开态自审。
+
+&#x20; \* 完成 API 20 兼容性零警告检查、全流程回归测试及真机抓包确认零公网流量。
+
+
+
+\---
+
+
+
+\## 9. 技术风险与应对预案
+
+
+
+| 风险项 | 应对策略 |
+
+| :--- | :--- |
+
+| \*\*不同版本 `opencode serve` 路由或字段微调\*\* | 联调前从本地 `http://127.0.0.1:4096/doc` 导出实际 OpenAPI 3.1 JSON 核对；`RcpRestClient` 预留 `apiPrefix`；SSE 兼容 `part.delta` 与 `part.updated` 双通道；`diff` 兼容 `patch` 与 `before/after` |
+
+| \*\*一次性 `opencode pair` 配对码兑换接口差异\*\* | 严格在并发探测胜出单一局域网地址后再执行单通道兑换；联调核对实际配对端点后同步更新本 PRD 第 4.1 节与 `ConnectPage` |
+
+| \*\*超大 Diff 阻塞主线程\*\* | `UnifiedDiffParser` 对单文件超过 3000 行的变更默认首屏截断至 300 行并提供“展开全文”，超过 500KB 时移交 `taskpool` 子线程解析 |
+
+
+
+\---
+
+
+
+\## 10. 需求变更记录（Changelog）
+
+
+
+> 每次中途变更需求、修复协议偏差或新增功能时，Antigravity 必须在此表格追加一行记录。
+
+
+
+| 版本 | 日期 | 变更摘要 | 影响章节 / 模块 | 执行模型 |
+
+| :--- | :--- | :--- | :--- | :--- |
+
+| v1.0.0 | 2026-12-16 | 初版定稿：确立纯手机端、纯局域网架构，移除离线演示模式与应用市场提审清单，明确 API 20 与双 Skill 执行约束 | 全文 | Gemini |
+
+| v1.0.1 | 2026-12-16 | 确定应用名称为 `Opencode Remote` 并补充 `AppScope`/`entry` 多语言资源配置；明确 Windows 开发环境与全模块纯 ArkTS（不启用 Native）约束 | 顶部元信息、1.2、2.1、3.1–3.3、5.3、5.7、8 | Gemini |
+

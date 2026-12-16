@@ -1,0 +1,9 @@
+{
+  "module": {
+    "name": "core_net",
+    "type": "har",
+    "deviceTypes": [
+      "default"
+    ]
+  }
+}
