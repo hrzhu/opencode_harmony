@@ -8,6 +8,7 @@ build/
 .agents/
 *.log
 .preview/
+BuildProfile.ets
 .cxx
 /.clangd
 /.clang-format
