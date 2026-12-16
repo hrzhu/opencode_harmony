@@ -1,10 +1,13 @@
 {
   "name": "entry",
   "version": "1.0.0",
-  "description": "Please describe the basic information.",
+  "description": "Opencode Remote HarmonyOS phone client.",
   "main": "",
   "author": "",
   "license": "",
-  "dependencies": {}
+  "dependencies": {
+    "core_model": "file:../core_model",
+    "core_net": "file:../core_net"
+  }
 }
 

@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Opencode Remote LAN Client"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Opencode Remote LAN Client"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Opencode Remote"
+    }
+  ]
+}

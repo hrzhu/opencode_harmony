@@ -1,7 +1,7 @@
 {
   "name": "core_model",
   "version": "1.0.0",
-  "description": "Please describe the basic information.",
+  "description": "Opencode Remote pure ArkTS domain models, DTOs, and client contracts.",
   "main": "Index.ets",
   "author": "",
   "license": "Apache-2.0",
