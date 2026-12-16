@@ -1,0 +1,457 @@
+/**
+ * OpenCode 服务端 REST 与 SSE 严格类型 DTO（零系统 Kit 依赖，禁止 any/unknown）
+ */
+
+/**
+ * 会话运行态枚举值（API-04 GET /session/status & SSE session.status）
+ */
+export type SessionRunState = 'idle' | 'busy' | 'retry';
+
+/**
+ * 消息角色
+ */
+export type MessageRole = 'user' | 'assistant' | 'system';
+
+/**
+ * 工具调用执行状态
+ */
+export type ToolRunStatus = 'pending' | 'running' | 'completed' | 'error';
+
+/**
+ * 权限审批决策值（API-10 POST /permission/:requestID/reply）
+ */
+export type PermissionDecision = 'once' | 'always' | 'reject';
+
+/**
+ * 代码变更文件状态
+ */
+export type FileDiffStatus = 'added' | 'modified' | 'deleted' | 'renamed';
+
+/**
+ * API-01: GET /global/health 响应体
+ */
+export interface GlobalHealthDto {
+  healthy: boolean;
+  version: string;
+}
+
+/**
+ * 连通性探测与健康检查封装结果
+ */
+export interface HealthCheckResult {
+  reachable: boolean;
+  requiresAuth: boolean;
+  statusCode: number;
+  rttMs: number;
+  health?: GlobalHealthDto;
+}
+
+/**
+ * 会话时间戳信息
+ */
+export interface SessionTimeDto {
+  created: number;
+  updated: number;
+  compacting?: number;
+  archived?: number;
+}
+
+/**
+ * 会话代码变更统计摘要
+ */
+export interface SessionSummaryDto {
+  additions: number;
+  deletions: number;
+  files: number;
+  diffs?: FileDiffDto[];
+}
+
+/**
+ * 会话分享链接元数据
+ */
+export interface SessionShareDto {
+  url: string;
+}
+
+/**
+ * 会话回滚点元数据
+ */
+export interface SessionRevertDto {
+  messageID: string;
+  partID?: string;
+  snapshot?: string;
+  diff?: string;
+}
+
+/**
+ * API-02 / API-03: 会话实体 DTO（GET /session, POST /session）
+ */
+export interface SessionDto {
+  id: string;
+  projectID?: string;
+  directory?: string;
+  parentID?: string;
+  title: string;
+  version?: string;
+  time: SessionTimeDto;
+  summary?: SessionSummaryDto;
+  share?: SessionShareDto;
+  revert?: SessionRevertDto;
+}
+
+/**
+ * API-03: POST /session 创建会话请求体
+ */
+export interface CreateSessionRequestDto {
+  title?: string;
+  parentID?: string;
+}
+
+/**
+ * API-04: GET /session/status 单会话运行状态 DTO
+ */
+export interface SessionStatusDto {
+  type: SessionRunState;
+  attempt?: number;
+  message?: string;
+  next?: number;
+}
+
+/**
+ * 消息时间戳信息
+ */
+export interface MessageTimeDto {
+  created: number;
+  completed?: number;
+}
+
+/**
+ * Token 缓存统计
+ */
+export interface TokenCacheDto {
+  read: number;
+  write: number;
+}
+
+/**
+ * 消息 Token 消耗统计
+ */
+export interface MessageTokensDto {
+  input: number;
+  output: number;
+  reasoning: number;
+  cache?: TokenCacheDto;
+}
+
+/**
+ * 消息错误详情数据
+ */
+export interface MessageErrorDataDto {
+  message?: string;
+  statusCode?: number;
+  isRetryable?: boolean;
+}
+
+/**
+ * 消息/会话错误结构
+ */
+export interface MessageErrorDto {
+  name: string;
+  message?: string;
+  data?: MessageErrorDataDto;
+}
+
+/**
+ * 消息元信息 DTO
+ */
+export interface MessageInfoDto {
+  id: string;
+  sessionID: string;
+  role: MessageRole;
+  time?: MessageTimeDto;
+  parentID?: string;
+  modelID?: string;
+  providerID?: string;
+  mode?: string;
+  agent?: string;
+  cost?: number;
+  tokens?: MessageTokensDto;
+  error?: MessageErrorDto;
+}
+
+/**
+ * 工具状态时间范围
+ */
+export interface ToolTimeDto {
+  start?: number;
+  end?: number;
+  compacted?: number;
+}
+
+/**
+ * 工具执行状态 DTO
+ */
+export interface ToolStateDto {
+  status: ToolRunStatus;
+  input?: Record<string, Object>;
+  raw?: string;
+  output?: string;
+  title?: string;
+  error?: string;
+  metadata?: Record<string, Object>;
+  time?: ToolTimeDto;
+}
+
+/**
+ * Part 时间范围
+ */
+export interface PartTimeDto {
+  start?: number;
+  end?: number;
+}
+
+/**
+ * 消息分片（Part）DTO
+ * 覆盖 text / reasoning / tool / patch / file / step-start / step-finish 等类型
+ */
+export interface MessagePartDto {
+  id: string;
+  sessionID: string;
+  messageID: string;
+  type: string;
+  text?: string;
+  tool?: string;
+  callID?: string;
+  state?: ToolStateDto;
+  files?: string[];
+  hash?: string;
+  reason?: string;
+  snapshot?: string;
+  time?: PartTimeDto;
+}
+
+/**
+ * API-05: GET /session/:id/message 返回的单条消息包裹结构
+ */
+export interface SessionMessageEnvelopeDto {
+  info: MessageInfoDto;
+  parts: MessagePartDto[];
+}
+
+/**
+ * API-05 服务端兼容解析结构（兼容 { info, parts } 与扁平消息变体）
+ */
+export interface RawSessionMessageItemDto {
+  info?: MessageInfoDto;
+  parts?: MessagePartDto[];
+  id?: string;
+  sessionID?: string;
+  role?: MessageRole;
+  time?: MessageTimeDto;
+  parentID?: string;
+  modelID?: string;
+  providerID?: string;
+  agent?: string;
+  error?: MessageErrorDto;
+}
+
+/**
+ * API-06: POST /session/:id/prompt_async 输入分片
+ */
+export interface PromptTextPartInputDto {
+  type: 'text';
+  text: string;
+}
+
+/**
+ * API-06: 指定模型参数
+ */
+export interface PromptModelSpecDto {
+  providerID: string;
+  modelID: string;
+}
+
+/**
+ * API-06: POST /session/:id/prompt_async 可选扩展项
+ */
+export interface PromptAsyncOptionsDto {
+  messageID?: string;
+  model?: PromptModelSpecDto;
+  agent?: string;
+  noReply?: boolean;
+  system?: string;
+}
+
+/**
+ * API-06: POST /session/:id/prompt_async 完整请求体
+ */
+export interface PromptAsyncRequestDto {
+  messageID?: string;
+  model?: PromptModelSpecDto;
+  agent?: string;
+  noReply?: boolean;
+  system?: string;
+  parts: PromptTextPartInputDto[];
+}
+
+/**
+ * API-08: GET /session/:id/diff 单文件变更 DTO
+ * 同时兼容 diff / patch 统一补丁字段与 before / after 全文降级字段
+ */
+export interface FileDiffDto {
+  file: string;
+  path?: string;
+  status?: FileDiffStatus;
+  additions?: number;
+  deletions?: number;
+  diff?: string;
+  patch?: string;
+  before?: string;
+  after?: string;
+}
+
+/**
+ * 权限请求关联的工具调用引用
+ */
+export interface PermissionToolRefDto {
+  messageID: string;
+  callID: string;
+}
+
+/**
+ * 权限请求时间戳
+ */
+export interface PermissionTimeDto {
+  created: number;
+}
+
+/**
+ * API-09 & SSE permission.asked: 待审批权限请求 DTO
+ * 兼容新版 { id, sessionID, permission, patterns } 与旧版 { id, sessionID, type, pattern, title }
+ */
+export interface PermissionRequestDto {
+  id: string;
+  sessionID: string;
+  permission: string;
+  type?: string;
+  title?: string;
+  patterns: string[];
+  metadata?: Record<string, Object>;
+  always?: string[];
+  tool?: PermissionToolRefDto;
+  time?: PermissionTimeDto;
+}
+
+/**
+ * 服务端权限请求原始线格式（用于安全反序列化归一化）
+ */
+export interface RawPermissionRequestDto {
+  id?: string;
+  requestID?: string;
+  sessionID?: string;
+  permission?: string;
+  type?: string;
+  title?: string;
+  patterns?: string[];
+  pattern?: string;
+  metadata?: Record<string, Object>;
+  always?: string[];
+  tool?: PermissionToolRefDto;
+  time?: PermissionTimeDto;
+}
+
+/**
+ * API-10: POST /permission/:requestID/reply 请求体
+ */
+export interface PermissionReplyRequestDto {
+  reply: PermissionDecision;
+  message?: string;
+}
+
+/**
+ * 扫码配对 JSON 载荷 DTO（opencode pair）
+ */
+export interface PairingQrPayloadDto {
+  code?: string;
+  urls?: string[];
+  url?: string;
+  directory?: string;
+}
+
+/**
+ * SSE 原始帧（由 SseStreamParser 解析输出）
+ */
+export interface RawSseFrame {
+  event: string;
+  data: string;
+  id?: string;
+  retryMs?: number;
+}
+
+/**
+ * SSE 事件属性并集线格式（覆盖 /event 与 /global/event 内层 properties）
+ * 采用显式可选字段避免动态索引访问与运行时反射
+ */
+export interface SseWirePropertiesDto {
+  // 通用与会话标识
+  sessionID?: string;
+  messageID?: string;
+  partID?: string;
+
+  // message.updated / session.created / session.updated / session.deleted
+  info?: Object;
+
+  // message.part.delta
+  field?: string;
+  delta?: string;
+
+  // message.part.updated
+  part?: MessagePartDto;
+
+  // session.status
+  status?: SessionStatusDto;
+
+  // session.diff
+  diff?: FileDiffDto[];
+
+  // session.error
+  error?: MessageErrorDto;
+
+  // permission.asked（扁平属性兼容）
+  id?: string;
+  permission?: string;
+  type?: string;
+  title?: string;
+  patterns?: string[];
+  pattern?: string;
+  metadata?: Record<string, Object>;
+  always?: string[];
+  tool?: PermissionToolRefDto;
+  time?: PermissionTimeDto;
+
+  // permission.replied
+  requestID?: string;
+  permissionID?: string;
+  reply?: PermissionDecision;
+  response?: string;
+}
+
+/**
+ * SSE /event 直接事件包裹格式：{ type, properties }
+ */
+export interface SseDirectPayloadDto {
+  type?: string;
+  properties?: SseWirePropertiesDto;
+}
+
+/**
+ * SSE 顶层兼容包裹格式：
+ * - /event: { type, properties }
+ * - /global/event: { directory, payload: { type, properties } }
+ */
+export interface SseWireEnvelopeDto {
+  type?: string;
+  properties?: SseWirePropertiesDto;
+  directory?: string;
+  payload?: SseDirectPayloadDto;
+}
