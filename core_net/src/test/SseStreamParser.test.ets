@@ -158,31 +158,14 @@ export default function sseStreamParserTest(): void {
     });
 
     it('parses_paginated_session_response_and_location_directory_fallback', 0, () => {
-      const paginatedJson: string = JSON.stringify({
-        data: [
-          {
-            id: 'ses-older',
-            title: 'Older Session',
-            location: { directory: '/workspace/harmony_app' },
-            time: { created: 100, updated: 200 }
-          },
-          {
-            id: 'ses-newer',
-            title: 'Newer Session',
-            directory: '/workspace/legacy_dir',
-            time: { created: 150, updated: 500 }
-          },
-          {
-            id: 'ses-no-dir',
-            title: 'No Dir Session',
-            time: { created: 50, updated: 80 }
-          }
-        ],
-        cursor: {
-          previous: null,
-          next: 'cursor_tok_2'
-        }
-      });
+      const paginatedJson: string = '{' +
+        '"data":[' +
+          '{"id":"ses-older","title":"Older Session","location":{"directory":"/workspace/harmony_app"},"time":{"created":100,"updated":200}},' +
+          '{"id":"ses-newer","title":"Newer Session","directory":"/workspace/legacy_dir","time":{"created":150,"updated":500}},' +
+          '{"id":"ses-no-dir","title":"No Dir Session","time":{"created":50,"updated":80}}' +
+        '],' +
+        '"cursor":{"previous":null,"next":"cursor_tok_2"}' +
+      '}';
 
       const pageSessions: SessionDto[] = LanOpenCodeClient.parseSessionListJson(paginatedJson);
       expect(pageSessions.length).assertEqual(3);
