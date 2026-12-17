@@ -186,7 +186,8 @@ export struct ConnectPage {
         candidateUrls: scanOutcome.candidateBaseUrls,
         allowLoopback: false,
         directory: scanOutcome.directory,
-        pairingCode: scanOutcome.pairingCode
+        pairingCode: scanOutcome.pairingCode,
+        authConnectPath: scanOutcome.authConnectPath
       });
       this.applyConnectOutcome(connectResult, scanOutcome.directory);
     } finally {

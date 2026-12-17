@@ -5,6 +5,8 @@ import {
 } from '../main/ets/feature_pair/scan/PairingQrScanner';
 import { LanMdnsDiscoverer } from '../main/ets/feature_pair/discovery/LanMdnsDiscoverer';
 import { ServerProfileStore } from '../main/ets/storage/ServerProfileStore';
+import { AppSessionHost } from '../main/ets/app/AppSessionHost';
+import { ServerCredential } from 'core_model';
 
 export default function pairingQrScannerTest(): void {
   describe('PairingQrScannerTest', () => {
@@ -123,6 +125,44 @@ export default function pairingQrScannerTest(): void {
         host: { address: '1.1.1.1' }
       });
       expect(blockedPublicMdns === undefined).assertTrue();
+    });
+
+    it('parses_pairing_exchange_session_token_with_basic_and_bearer_fallback', 0, () => {
+      const creds1: ServerCredential[] = AppSessionHost.parseExchangedCredentials({
+        statusCode: 200,
+        contentType: 'application/json',
+        bodyText: JSON.stringify({
+          token: 'sess_tok_abc123',
+          user: { username: 'opencode' }
+        }),
+        rttMs: 12
+      });
+      expect(creds1.length).assertEqual(2);
+      expect(creds1[0].scheme).assertEqual('basic');
+      expect(creds1[0].username).assertEqual('opencode');
+      expect(creds1[0].secret).assertEqual('sess_tok_abc123');
+      expect(creds1[1].scheme).assertEqual('bearer');
+      expect(creds1[1].secret).assertEqual('sess_tok_abc123');
+
+      const creds2: ServerCredential[] = AppSessionHost.parseExchangedCredentials({
+        statusCode: 200,
+        contentType: 'application/json',
+        bodyText: JSON.stringify({
+          data: { sessionToken: 'nested_tok_99', scheme: 'bearer' }
+        }),
+        rttMs: 8
+      });
+      expect(creds2.length).assertEqual(2);
+      expect(creds2[0].scheme).assertEqual('bearer');
+      expect(creds2[0].secret).assertEqual('nested_tok_99');
+
+      const htmlResp: ServerCredential[] = AppSessionHost.parseExchangedCredentials({
+        statusCode: 200,
+        contentType: 'text/html',
+        bodyText: '<html><body>SPA</body></html>',
+        rttMs: 5
+      });
+      expect(htmlResp.length).assertEqual(0);
     });
   });
 }

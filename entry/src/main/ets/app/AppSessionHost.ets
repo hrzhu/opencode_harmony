@@ -19,7 +19,6 @@ import {
   LanOpenCodeClient,
   LanProbeSummary,
   LanProbeWinner,
-  OpenCodeHttpError,
   RcpRestClient,
   RestRawResponse
 } from 'core_net';
@@ -34,13 +33,24 @@ interface PairingExchangeRequestDto {
   code: string;
 }
 
+interface PairingExchangeUserDto {
+  username?: string;
+}
+
 interface PairingExchangeResponseDto {
   token?: string;
+  sessionToken?: string;
   accessToken?: string;
   secret?: string;
   password?: string;
   username?: string;
   scheme?: string;
+  user?: PairingExchangeUserDto;
+  data?: PairingExchangeResponseDto;
+}
+
+interface PairingExchangeResult {
+  candidates: ServerCredential[];
 }
 
 /**
@@ -56,6 +66,10 @@ export interface ConnectRequestInput {
    * 可选一次性配对码（仅在只读并发探测胜出唯一地址后单通道兑换）
    */
   pairingCode?: string;
+  /**
+   * 可选来自扫码 URL 的原始配对路径（如 /auth/connect/<code> 或 /api/auth/connect/<code>）
+   */
+  authConnectPath?: string;
   /**
    * 手动表单提交的临时鉴权信息（验证通过并加密写入 CredentialVault 后调用方立刻清空组件明文）
    */
@@ -360,26 +374,31 @@ export class AppSessionHost {
       }
 
       // Step 2: 若携带单次配对码（opencode pair），仅对唯一胜出的 baseUrl 执行单通道兑换
+      // OpenCode 服务端通过 GET /auth/connect/<code> (Accept: application/json) 兑换 session token；
+      // 兑换出的令牌可能是 HTTP Basic Auth 的 password（默认用户名 opencode）或 Bearer Token，需按顺序核验鉴权方案。
+      let exchangedCandidates: ServerCredential[] = [];
       if (
         input.pairingCode !== undefined &&
         input.pairingCode.trim().length > 0 &&
         pendingCredentialToSave === undefined
       ) {
-        const exchanged: ServerCredential | undefined = await this.tryExchangePairingCode(
+        const exchangeResult: PairingExchangeResult = await this.tryExchangePairingCode(
           winner.baseUrl,
           apiPrefix,
-          input.pairingCode.trim()
+          input.pairingCode.trim(),
+          input.authConnectPath
         );
-        if (exchanged !== undefined) {
-          pendingCredentialToSave = exchanged;
-          storedAuthHeader = this.credentialVault.formatAuthorizationHeader(exchanged);
+        exchangedCandidates = exchangeResult.candidates;
+        if (exchangedCandidates.length > 0) {
+          pendingCredentialToSave = exchangedCandidates[0];
+          storedAuthHeader = this.credentialVault.formatAuthorizationHeader(exchangedCandidates[0]);
         } else if (winner.requiresAuth && storedAuthHeader === undefined) {
-          // 服务端要求 HTTP Basic Auth 且未返回可兑换令牌 -> 引导补录密码（保留胜出地址回填）
+          // 服务端要求鉴权但配对码未能兑换出有效令牌（可能已过期/已被使用或服务端需手动密码）
           return {
             status: 'auth_required',
             winningBaseUrl: winner.baseUrl,
             rttMs: winner.rttMs,
-            errorMessage: '已定位局域网主机，该服务端启用了访问密码，请补充密码完成连接。',
+            errorMessage: '已定位局域网主机，但配对码未能完成自动鉴权（可能已过期或该主机需手动输入密码），请重新扫码或补充密码。',
             failureDetails: []
           };
         }
@@ -387,34 +406,68 @@ export class AppSessionHost {
 
       // Step 3: 若探测返回 401 Requires Auth，检验可用凭据是否能通过 GET /api/session (200 + JSON)
       if (winner.requiresAuth) {
-        if (storedAuthHeader === undefined) {
-          return {
-            status: 'auth_required',
-            winningBaseUrl: winner.baseUrl,
-            rttMs: winner.rttMs,
-            errorMessage: hasManualPassword
-              ? '用户名或密码不正确（HTTP 401），请核对后重试。'
-              : '该 OpenCode 主机需要访问密码（HTTP 401），请在下方补充密码。',
-            failureDetails: []
-          };
-        }
+        if (exchangedCandidates.length > 0) {
+          // 逐一验证配对码兑换出的凭据形态（Basic 密码优先 / Bearer 兜底），命中即落盘
+          let verifiedCredential: ServerCredential | undefined = undefined;
+          for (let i: number = 0; i < exchangedCandidates.length; i++) {
+            const candidateCred: ServerCredential = exchangedCandidates[i];
+            const candidateHeader: string | undefined =
+              this.credentialVault.formatAuthorizationHeader(candidateCred);
+            if (candidateHeader === undefined) {
+              continue;
+            }
+            const verifySummary: LanProbeSummary = await this.prober.probeFastest([winner.baseUrl], {
+              allowLoopback: allowLoopback,
+              apiPrefix: apiPrefix,
+              authorizationHeader: candidateHeader
+            });
+            if (verifySummary.winner !== undefined && !verifySummary.winner.requiresAuth) {
+              verifiedCredential = candidateCred;
+              break;
+            }
+          }
 
-        const authVerifySummary: LanProbeSummary = await this.prober.probeFastest([winner.baseUrl], {
-          allowLoopback: allowLoopback,
-          apiPrefix: apiPrefix,
-          authorizationHeader: storedAuthHeader
-        });
+          if (verifiedCredential === undefined) {
+            return {
+              status: 'auth_required',
+              winningBaseUrl: winner.baseUrl,
+              rttMs: winner.rttMs,
+              errorMessage: '配对码兑换的令牌未通过服务端鉴权（HTTP 401），请重新运行 opencode pair 或手动输入密码。',
+              failureDetails: []
+            };
+          }
+          pendingCredentialToSave = verifiedCredential;
+          storedAuthHeader = this.credentialVault.formatAuthorizationHeader(verifiedCredential);
+        } else {
+          if (storedAuthHeader === undefined) {
+            return {
+              status: 'auth_required',
+              winningBaseUrl: winner.baseUrl,
+              rttMs: winner.rttMs,
+              errorMessage: hasManualPassword
+                ? '用户名或密码不正确（HTTP 401），请核对后重试。'
+                : '该 OpenCode 主机需要访问密码（HTTP 401），请在下方补充密码。',
+              failureDetails: []
+            };
+          }
 
-        if (authVerifySummary.winner === undefined || authVerifySummary.winner.requiresAuth) {
-          return {
-            status: 'auth_required',
-            winningBaseUrl: winner.baseUrl,
-            rttMs: winner.rttMs,
-            errorMessage: hasManualPassword
-              ? '用户名或密码验证未通过（HTTP 401），请核对电脑端 OPENCODE_SERVER_PASSWORD。'
-              : '已保存的鉴权凭据已失效（HTTP 401），请重新输入密码。',
-            failureDetails: []
-          };
+          const authVerifySummary: LanProbeSummary = await this.prober.probeFastest([winner.baseUrl], {
+            allowLoopback: allowLoopback,
+            apiPrefix: apiPrefix,
+            authorizationHeader: storedAuthHeader
+          });
+
+          if (authVerifySummary.winner === undefined || authVerifySummary.winner.requiresAuth) {
+            return {
+              status: 'auth_required',
+              winningBaseUrl: winner.baseUrl,
+              rttMs: winner.rttMs,
+              errorMessage: hasManualPassword
+                ? '用户名或密码验证未通过（HTTP 401），请核对电脑端 OPENCODE_SERVER_PASSWORD。'
+                : '已保存的鉴权凭据已失效（HTTP 401），请重新输入密码。',
+              failureDetails: []
+            };
+          }
         }
       }
 
@@ -825,87 +878,146 @@ export class AppSessionHost {
   }
 
   /**
-   * 仅在并发只读探测确定唯一胜出地址后，单通道提交一次性配对码（防止多网卡双通冲废单次 code）
+   * 仅在并发只读探测确定唯一胜出地址后，单通道兑换一次性配对码（防止多网卡双通冲废单次 code）
+   *
+   * 协议顺序：
+   * 1. 优先使用 OpenCode 标准端点 GET /auth/connect/<code>（携带 Accept: application/json 获取 JSON 令牌）
+   * 2. 兼容带 /api 前缀的 GET /api/auth/connect/<code>
+   * 3. 最后兜底 POST /auth/connect/<code> 与 POST /api/auth/connect/<code>
    */
   private async tryExchangePairingCode(
     winningBaseUrl: string,
     apiPrefix: string,
-    pairingCode: string
-  ): Promise<ServerCredential | undefined> {
+    pairingCode: string,
+    authConnectPath?: string
+  ): Promise<PairingExchangeResult> {
     const encodedCode: string = encodeURIComponent(pairingCode);
-    const prefixesToTry: string[] = [apiPrefix];
-    if (apiPrefix !== '') {
-      prefixesToTry.push('');
+    const defaultPath: string = `/auth/connect/${encodedCode}`;
+    const targetPaths: string[] = [];
+
+    if (authConnectPath !== undefined && authConnectPath.trim().length > 0) {
+      targetPaths.push(authConnectPath.trim());
     }
-
-    for (let i: number = 0; i < prefixesToTry.length; i++) {
-      const currentPrefix: string = prefixesToTry[i];
-      const tempRest: RcpRestClient = new RcpRestClient({
-        baseUrl: winningBaseUrl,
-        apiPrefix: currentPrefix,
-        connectTimeoutMs: 2500,
-        transferTimeoutMs: 4000
-      });
-
-      try {
-        const reqBody: PairingExchangeRequestDto = {
-          code: pairingCode
-        };
-        const resp: RestRawResponse = await tempRest.requestRaw(
-          'POST',
-          `/auth/connect/${encodedCode}`,
-          reqBody
-        );
-        const extracted: ServerCredential | undefined = AppSessionHost.parseExchangedCredential(resp);
-        if (extracted !== undefined) {
-          return extracted;
-        }
-      } catch (err) {
-        if (err instanceof OpenCodeHttpError && err.statusCode === 401) {
-          return undefined;
-        }
-      } finally {
-        tempRest.close();
+    if (targetPaths.indexOf(defaultPath) < 0) {
+      targetPaths.push(defaultPath);
+    }
+    if (apiPrefix.length > 0) {
+      const prefixedPath: string = `${apiPrefix}${defaultPath}`;
+      if (targetPaths.indexOf(prefixedPath) < 0) {
+        targetPaths.push(prefixedPath);
       }
     }
-    return undefined;
+
+    const tempRest: RcpRestClient = new RcpRestClient({
+      baseUrl: winningBaseUrl,
+      apiPrefix: '',
+      connectTimeoutMs: 2500,
+      transferTimeoutMs: 4000
+    });
+
+    try {
+      // 优先执行 GET（OpenCode 标准 server.connect 协议）
+      for (let i: number = 0; i < targetPaths.length; i++) {
+        try {
+          const resp: RestRawResponse = await tempRest.requestRaw('GET', targetPaths[i]);
+          const parsed: ServerCredential[] = AppSessionHost.parseExchangedCredentials(resp);
+          if (parsed.length > 0) {
+            return { candidates: parsed };
+          }
+          // 若服务端明确返回 401/403/410 说明码已失效或已被消费，停止盲试避免反复打错路径
+          if (resp.statusCode === 401 || resp.statusCode === 410) {
+            return { candidates: [] };
+          }
+        } catch {
+          // 继续尝试下一个候选路径
+        }
+      }
+
+      // 兜底尝试 POST（兼容旧版或自定义反代实现）
+      const reqBody: PairingExchangeRequestDto = {
+        code: pairingCode
+      };
+      for (let i: number = 0; i < targetPaths.length; i++) {
+        try {
+          const resp: RestRawResponse = await tempRest.requestRaw('POST', targetPaths[i], reqBody);
+          const parsed: ServerCredential[] = AppSessionHost.parseExchangedCredentials(resp);
+          if (parsed.length > 0) {
+            return { candidates: parsed };
+          }
+        } catch {
+          // 忽略并继续
+        }
+      }
+    } finally {
+      tempRest.close();
+    }
+
+    return { candidates: [] };
   }
 
-  private static parseExchangedCredential(resp: RestRawResponse): ServerCredential | undefined {
+  /**
+   * 从配对兑换响应 JSON 中提取所有可能的候选凭据（纯函数，可直接单测）
+   * OpenCode GET /auth/connect/:code 返回的 session token 可能用作 HTTP Basic password（用户名 opencode）或 Bearer token
+   */
+  public static parseExchangedCredentials(resp: RestRawResponse): ServerCredential[] {
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
-      return undefined;
+      return [];
     }
     const body: string = resp.bodyText.trim();
     if (body.length === 0) {
-      return undefined;
+      return [];
     }
     try {
-      const parsed: PairingExchangeResponseDto = JSON.parse(body) as PairingExchangeResponseDto;
-      const bearerToken: string | undefined = parsed.token ?? parsed.accessToken;
-      if (typeof bearerToken === 'string' && bearerToken.trim().length > 0) {
-        return {
-          scheme: 'bearer',
-          secret: bearerToken.trim(),
-          updatedAt: Date.now()
-        };
+      const root: PairingExchangeResponseDto = JSON.parse(body) as PairingExchangeResponseDto;
+      const parsed: PairingExchangeResponseDto = root.data !== undefined ? root.data : root;
+      const now: number = Date.now();
+      const resolvedUser: string = AppSessionHost.resolveExchangedUsername(parsed);
+      const out: ServerCredential[] = [];
+
+      const rawToken: string | undefined = parsed.sessionToken ?? parsed.token ?? parsed.accessToken;
+      if (typeof rawToken === 'string' && rawToken.trim().length > 0) {
+        const cleanToken: string = rawToken.trim();
+        const explicitScheme: string = typeof parsed.scheme === 'string' ? parsed.scheme.trim().toLowerCase() : '';
+        if (explicitScheme === 'bearer') {
+          out.push({ scheme: 'bearer', secret: cleanToken, updatedAt: now });
+          out.push({ scheme: 'basic', username: resolvedUser, secret: cleanToken, updatedAt: now });
+        } else {
+          // OpenCode 文档说明 GET /auth/connect/:code 返回的 session token 默认可作为 Basic Auth password 使用，同时保留 Bearer 兜底
+          out.push({ scheme: 'basic', username: resolvedUser, secret: cleanToken, updatedAt: now });
+          out.push({ scheme: 'bearer', secret: cleanToken, updatedAt: now });
+        }
+        return out;
       }
+
       const basicSecret: string | undefined = parsed.password ?? parsed.secret;
       if (typeof basicSecret === 'string' && basicSecret.length > 0) {
-        const username: string =
-          (typeof parsed.username === 'string' && parsed.username.trim().length > 0)
-            ? parsed.username.trim()
-            : DEFAULT_BASIC_AUTH_USERNAME;
-        return {
+        out.push({
           scheme: 'basic',
-          username: username,
+          username: resolvedUser,
           secret: basicSecret,
-          updatedAt: Date.now()
-        };
+          updatedAt: now
+        });
+        out.push({
+          scheme: 'bearer',
+          secret: basicSecret,
+          updatedAt: now
+        });
+        return out;
       }
     } catch {
-      // 非 JSON 兑换响应忽略
+      // 非 JSON 兑换响应（如误命中 HTML 页面）忽略
     }
-    return undefined;
+    return [];
+  }
+
+  private static resolveExchangedUsername(parsed: PairingExchangeResponseDto): string {
+    if (typeof parsed.username === 'string' && parsed.username.trim().length > 0) {
+      return parsed.username.trim();
+    }
+    if (parsed.user !== undefined && typeof parsed.user.username === 'string' && parsed.user.username.trim().length > 0) {
+      return parsed.user.username.trim();
+    }
+    return DEFAULT_BASIC_AUTH_USERNAME;
   }
 
   private bindProcessLifecycle(appContext: common.ApplicationContext): void {
