@@ -4,7 +4,7 @@
 
 > \*\*应用名称\*\*：Opencode Remote（桌面图标名与系统应用名统一）
 
-> \*\*文档状态\*\*：v1.0.2 联调同步稿（面向 Antigravity AI 编码执行）
+> \*\*文档状态\*\*：v1.0.3 联调同步稿（面向 Antigravity AI 编码执行）
 
 > \*\*移植参考\*\*：`https://github.com/anomalyco/opencode-mobile/tree/android/v0.9.9`
 
@@ -616,7 +616,7 @@ OpencodeRemote/
 
 \* \*\*内置《局域网连接与排错指南》\*\*：静态内置步骤卡片，涵盖：
 
-&#x20; 1. 电脑端启动命令示例（`opencode serve --hostname 0.0.0.0 --mdns` / `opencode pair`）
+&#x20; 1. 电脑端启动命令示例（`opencode serve --hostname 0.0.0.0 --port 4096` / `opencode pair`，注意新版 v2 CLI 已移除 `--mdns` 参数）
 
 &#x20; 2. 确保手机与电脑处于同一局域网 Wi-Fi 且关闭路由器 AP 隔离
 
@@ -785,4 +785,6 @@ Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测�
 | v1.0.1 | 2026-12-16 | 确定应用名称为 `Opencode Remote` 并补充 `AppScope`/`entry` 多语言资源配置；明确 Windows 开发环境与全模块纯 ArkTS（不启用 Native）约束 | 顶部元信息、1.2、2.1、3.1–3.3、5.3、5.7、8 | Gemini |
 
 | v1.0.2 | 2026-12-17 | 根据真机与 `opencode serve` 实测联调结果修正协议层：默认启用 `apiPrefix = '/api'`；探测路径改为 `GET /api/session` 并增加 `Content-Type: application/json` 防 HTML 误判；SSE 建链增加 `Content-Type: text/event-stream` 校验及 `text/html` 致命终止保护；会话列表兼容 `{ data, cursor }` 分页包裹与 `location.directory`；SSE 事件归一化兼容 `{ id, type, data }` 载荷结构 | 4.1、4.2、5.1、8、10 / `core\_model`、`core\_net` | Gemini 4 Carbon |
+
+| v1.0.3 | 2026-12-17 | 根据实测 OpenCode v2 `opencode serve` CLI 参数列表，移除已废弃的 `--mdns` 启动参数示例，统一修正应用内排错提示与文档命令为 `opencode serve --hostname 0.0.0.0 --port 4096`，并在 `ConnectPage` mDNS 监听提示中补充未开启广播时的扫码/手动输入引导 | 5.7、10 / `Index.ets`、`ConnectPage.ets`、`SettingsPage.ets` | Gemini 4 Carbon |
 

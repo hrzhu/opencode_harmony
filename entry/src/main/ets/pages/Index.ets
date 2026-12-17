@@ -330,7 +330,7 @@ struct Index {
                 .fontColor($r('sys.color.font_primary'))
                 .width('100%')
 
-              Text('1. 电脑端绑定局域网网卡：请运行 opencode serve --hostname 0.0.0.0 --mdns，或运行 opencode pair 生成局域网二维码。若仅监听 127.0.0.1，手机将无法访问。')
+              Text('1. 电脑端绑定局域网网卡：请运行 opencode serve --hostname 0.0.0.0 --port 4096（或运行 opencode pair 生成局域网二维码）。若仅监听 127.0.0.1，手机将无法访问。')
                 .fontSize(13)
                 .lineHeight(19)
                 .fontColor($r('sys.color.font_secondary'))

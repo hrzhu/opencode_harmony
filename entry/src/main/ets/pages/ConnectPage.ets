@@ -549,7 +549,7 @@ export struct ConnectPage {
               .lineHeight(18)
               .fontColor($r('sys.color.font_secondary'))
               .width('100%')
-            Text('2. 确认电脑端以 opencode serve --hostname 0.0.0.0 --mdns 启动（而非仅 127.0.0.1）')
+            Text('2. 确认电脑端以 opencode serve --hostname 0.0.0.0 启动（而非仅 127.0.0.1）')
               .fontSize(12)
               .lineHeight(18)
               .fontColor($r('sys.color.font_secondary'))
@@ -621,7 +621,7 @@ export struct ConnectPage {
           this.mdnsStatusHint.length > 0
             ? this.mdnsStatusHint
             : (this.mdnsSearching
-                ? '正在监听局域网内的 OpenCode 服务广播（电脑端需加 --mdns 参数）...'
+                ? '正在监听局域网内的 OpenCode 服务广播（若当前 CLI 版本未发送 mDNS 广播，请直接扫码或手动输入内网 IP）...'
                 : '暂未发现局域网广播主机，可点击右上角刷新或手动输入地址。')
         )
           .fontSize(13)

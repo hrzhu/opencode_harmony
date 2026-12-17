@@ -22,7 +22,7 @@ export struct SettingsPage {
                 .fontColor($r('sys.color.font_primary'))
                 .width('100%')
 
-              Text('1. 电脑端启动命令：请执行 opencode serve --hostname 0.0.0.0 --mdns（或 opencode pair 生成局域网配对二维码），避免仅监听 127.0.0.1。')
+              Text('1. 电脑端启动命令：请执行 opencode serve --hostname 0.0.0.0 --port 4096（或 opencode pair 生成局域网配对二维码），避免仅监听 127.0.0.1。')
                 .fontSize(13)
                 .lineHeight(20)
                 .fontColor($r('sys.color.font_secondary'))
