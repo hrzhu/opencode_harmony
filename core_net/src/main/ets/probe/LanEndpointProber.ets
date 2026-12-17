@@ -2,6 +2,7 @@ import { rcp } from '@kit.RemoteCommunicationKit';
 import { connection } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { GlobalHealthDto } from 'core_model';
+import { HeaderDictionary, HttpHeaderUtils } from '../client/HttpHeaderUtils';
 import {
   LanAddressGuard,
   LanHostKind,
@@ -40,6 +41,7 @@ export interface RejectedEndpointCandidate {
 export interface LanProbeFailureItem {
   baseUrl: string;
   statusCode?: number;
+  contentType?: string;
   errorCode?: number;
   reason: string;
 }
@@ -54,6 +56,7 @@ export interface LanProbeWinner {
   statusCode: number;
   requiresAuth: boolean;
   rttMs: number;
+  contentType?: string;
   health?: GlobalHealthDto;
 }
 
@@ -65,6 +68,16 @@ export interface LanProbeSummary {
   rankedCandidates: RankedEndpointCandidate[];
   rejectedCandidates: RejectedEndpointCandidate[];
   failures: LanProbeFailureItem[];
+}
+
+/**
+ * 单次探测响应头与状态码判定结果
+ */
+export interface ProbeResponseVerdict {
+  accepted: boolean;
+  requiresAuth: boolean;
+  contentType: string;
+  rejectReason: string;
 }
 
 /**
@@ -80,7 +93,7 @@ export interface LanProbeOptions {
    */
   allowLoopback?: boolean;
   /**
-   * 可选 API 路由前缀（默认 ""）
+   * 可选 API 路由前缀（默认 '/api'）
    */
   apiPrefix?: string;
   /**
@@ -103,13 +116,15 @@ interface RankCandidatesOutput {
 }
 
 /**
- * 多网卡私网并发竞速探测器（PRD 第 5.1 节）
+ * 多网卡私网并发竞速探测器（PRD 第 4.1 & 5.1 节）
  *
  * 1. 子网亲和度排序：
  *    同 /24 网段 (+100) -> 192.168.* (+60) -> 10.* (+50) -> .local (+30)
  *    -> 其他 172.16-31.* (+20) -> 私网/链路本地 IPv6 (+5) -> Docker 默认网桥 172.17.* (-20)
  * 2. 只读探测与一次性配对码兑换严格解耦：
- *    仅对 GET /global/health 发起并发竞速，首个返回 HTTP 200 或 401 的地址立即胜出并取消其余在途请求。
+ *    对 GET ${apiPrefix}/session（默认 /api/session）发起并发竞速：
+ *    - HTTP 200 且响应头 Content-Type 包含 application/json 视为无鉴权在线胜出（严防把 Web SPA text/html 误判为成功）
+ *    - HTTP 401 视为在线但需鉴权（requiresAuth: true）立即胜出并取消其余在途请求
  */
 export class LanEndpointProber {
   /**
@@ -126,6 +141,50 @@ export class LanEndpointProber {
       allowLoopback
     );
     return output.ranked;
+  }
+
+  /**
+   * 校验探测响应是否确实命中了 OpenCode API（防 Web SPA text/html 200 误判）
+   */
+  public static evaluateProbeResponse(
+    statusCode: number,
+    headers?: rcp.ResponseHeaders | HeaderDictionary
+  ): ProbeResponseVerdict {
+    const contentType: string = HttpHeaderUtils.extractContentType(headers);
+
+    if (statusCode === 401) {
+      return {
+        accepted: true,
+        requiresAuth: true,
+        contentType: contentType,
+        rejectReason: ''
+      };
+    }
+
+    if (statusCode === 200) {
+      if (HttpHeaderUtils.isJsonContentType(contentType)) {
+        return {
+          accepted: true,
+          requiresAuth: false,
+          contentType: contentType,
+          rejectReason: ''
+        };
+      }
+      const actualCt: string = contentType.length > 0 ? contentType : 'missing';
+      return {
+        accepted: false,
+        requiresAuth: false,
+        contentType: contentType,
+        rejectReason: `HTTP 200 但 Content-Type 非 application/json (${actualCt})，已拦截非 API 响应`
+      };
+    }
+
+    return {
+      accepted: false,
+      requiresAuth: false,
+      contentType: contentType,
+      rejectReason: `HTTP ${statusCode}`
+    };
   }
 
   /**
@@ -194,8 +253,8 @@ export class LanEndpointProber {
   }
 
   /**
-   * 对候选局域网地址并发发起 GET /global/health 竞速探测
-   * 首个返回 200 或 401 的地址立即胜出并取消所有其余请求
+   * 对候选局域网地址并发发起 GET ${apiPrefix}/session 竞速探测
+   * 首个返回 (200 + application/json) 或 401 的地址立即胜出并取消所有其余请求
    */
   public async probeFastest(candidateUrls: string[], options?: LanProbeOptions): Promise<LanProbeSummary> {
     const allowLoopback: boolean = options?.allowLoopback ?? true;
@@ -221,7 +280,7 @@ export class LanEndpointProber {
 
     const connectMs: number = options?.connectTimeoutMs ?? DEFAULT_PROBE_CONNECT_MS;
     const transferMs: number = options?.transferTimeoutMs ?? DEFAULT_PROBE_TRANSFER_MS;
-    const apiPrefix: string = LanEndpointProber.normalizeApiPrefix(options?.apiPrefix);
+    const apiPrefix: string = HttpHeaderUtils.resolveApiPrefix(options?.apiPrefix);
     const session: rcp.Session = rcp.createSession();
 
     return new Promise<LanProbeSummary>((resolve) => {
@@ -257,8 +316,8 @@ export class LanEndpointProber {
 
       for (let i: number = 0; i < ranked.length; i++) {
         const candidate: RankedEndpointCandidate = ranked[i];
-        const healthUrl: string = `${candidate.baseUrl}${apiPrefix}/global/health`;
-        const validation: LanValidationResult = LanAddressGuard.validateUrl(healthUrl, {
+        const probeUrl: string = `${candidate.baseUrl}${apiPrefix}/session`;
+        const validation: LanValidationResult = LanAddressGuard.validateUrl(probeUrl, {
           allowLoopback: allowLoopback
         });
         if (!validation.allowed || validation.endpoint === undefined) {
@@ -306,22 +365,19 @@ export class LanEndpointProber {
           }
           const rttMs: number = Math.max(0, Date.now() - startAt);
           const status: number = response.statusCode;
+          const verdict: ProbeResponseVerdict = LanEndpointProber.evaluateProbeResponse(status, response.headers);
 
-          if (status === 200 || status === 401) {
+          if (verdict.accepted) {
             settled = true;
-            let healthDto: GlobalHealthDto | undefined = undefined;
-            if (status === 200) {
-              healthDto = LanEndpointProber.tryParseHealthBody(response);
-            }
             closeSessionSafely();
             const winner: LanProbeWinner = {
               baseUrl: candidate.baseUrl,
               host: candidate.host,
               affinityScore: candidate.affinityScore,
               statusCode: status,
-              requiresAuth: status === 401,
+              requiresAuth: verdict.requiresAuth,
               rttMs: rttMs,
-              health: healthDto
+              contentType: verdict.contentType
             };
             resolve({
               winner: winner,
@@ -336,7 +392,8 @@ export class LanEndpointProber {
           failures.push({
             baseUrl: candidate.baseUrl,
             statusCode: status,
-            reason: `HTTP ${status}`
+            contentType: verdict.contentType,
+            reason: verdict.rejectReason
           });
           checkAllFailed();
         }).catch((err: BusinessError) => {
@@ -432,38 +489,5 @@ export class LanEndpointProber {
       }
     }
     return false;
-  }
-
-  private static normalizeApiPrefix(prefix?: string): string {
-    if (prefix === undefined) {
-      return '';
-    }
-    let clean: string = prefix.trim();
-    if (clean.length === 0 || clean === '/') {
-      return '';
-    }
-    if (!clean.startsWith('/')) {
-      clean = `/${clean}`;
-    }
-    while (clean.endsWith('/')) {
-      clean = clean.slice(0, clean.length - 1);
-    }
-    return clean;
-  }
-
-  private static tryParseHealthBody(response: rcp.Response): GlobalHealthDto | undefined {
-    try {
-      const bodyText: string | null = response.toString();
-      if (bodyText === null || bodyText.trim().length === 0) {
-        return undefined;
-      }
-      const dto: GlobalHealthDto = JSON.parse(bodyText) as GlobalHealthDto;
-      if (typeof dto.healthy === 'boolean' && typeof dto.version === 'string') {
-        return dto;
-      }
-      return undefined;
-    } catch {
-      return undefined;
-    }
   }
 }

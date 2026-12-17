@@ -2,7 +2,6 @@ import { common } from '@kit.AbilityKit';
 import {
   CreateSessionRequestDto,
   FileDiffDto,
-  GlobalHealthDto,
   HealthCheckResult,
   IOpenCodeClient,
   MessageInfoDto,
@@ -12,6 +11,7 @@ import {
   PermissionDecision,
   PermissionReplyRequestDto,
   PermissionRequestDto,
+  PermissionToolRefDto,
   PromptAsyncOptionsDto,
   PromptAsyncRequestDto,
   PromptTextPartInputDto,
@@ -19,9 +19,13 @@ import {
   RawSessionMessageItemDto,
   RawSseFrame,
   SessionDto,
+  SessionListPageDto,
   SessionMessageEnvelopeDto,
+  SessionRunState,
   SessionStatusDto,
+  SessionTimeDto,
   SseConnectionState,
+  SseDirectPayloadDto,
   SseFatalError,
   SseWireEnvelopeDto,
   SseWirePropertiesDto
@@ -29,6 +33,7 @@ import {
 import { LanGuardError } from '../guard/LanAddressGuard';
 import { IAuthHeaderProvider } from '../security/CredentialVault';
 import { SseConnectionManager } from '../sse/SseConnectionManager';
+import { HttpHeaderUtils } from './HttpHeaderUtils';
 import { OpenCodeHttpError, RcpRestClient, RestRawResponse } from './RcpRestClient';
 
 const MAX_TRACKED_PART_WATERMARKS: number = 2048;
@@ -42,6 +47,9 @@ export interface LanOpenCodeClientOptions {
   authHeaderProvider?: IAuthHeaderProvider;
   customAuthHeaderResolver?: () => Promise<string | undefined>;
   directory?: string;
+  /**
+   * API 路由前缀，默认 '/api'
+   */
   apiPrefix?: string;
   sseEndpointPath?: '/event' | '/global/event';
   restConnectTimeoutMs?: number;
@@ -52,9 +60,10 @@ export interface LanOpenCodeClientOptions {
 /**
  * OpenCode 局域网客户端完整实现（PRD 第 4.1 & 4.2 节）
  *
- * - 完整对接 API-01 ~ API-10 十个核心 REST 端点
- * - 统一归一化 /event（{ type, properties }）与 /global/event（{ directory, payload }）SSE 帧
- * - 同时支持 message.part.delta 主通道与 message.part.updated 全量文本长度差分兜底通道，零重复吐字
+ * - 默认启用 apiPrefix = '/api'，对接 /api/session、/api/event 等全部核心端点
+ * - listSessions() 兼容分页包裹结构 { data, cursor } 与数组结构，会话目录兼容 location.directory ?? directory
+ * - SSE 事件归一化同时兼容 { id, type, data }、{ type, properties } 与 { directory, payload } 三种载荷结构
+ * - 文本增量同时支持 message.part.delta 主通道与 message.part.updated 长度差分兜底通道
  */
 export class LanOpenCodeClient implements IOpenCodeClient {
   private readonly restClient: RcpRestClient;
@@ -63,7 +72,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
 
   private activeListener: OpenCodeEventListener | undefined = undefined;
   /**
-   * 记录每个 `${messageID}:${partID}` 已投递至上层的文本累计字符长度，
+   * 记录每个 `${messageID}:${partID}:${field}` 已投递至上层的文本累计字符长度，
    * 用于 message.part.delta 与 message.part.updated 双通道协同去重与差分补齐。
    */
   private readonly partTextLengths: Map<string, number> = new Map<string, number>();
@@ -118,6 +127,10 @@ export class LanOpenCodeClient implements IOpenCodeClient {
     return this.restClient.getBaseUrl();
   }
 
+  public getApiPrefix(): string {
+    return this.restClient.getApiPrefix();
+  }
+
   public getDirectory(): string | undefined {
     return this.restClient.getDirectory();
   }
@@ -134,28 +147,34 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   }
 
   /**
-   * API-01: GET /global/health 连通性与版本探测（200 正常，401 视为在线但需鉴权）
+   * API-01: GET /api/session 连通性与鉴权探测
+   * - 200 且 Content-Type 包含 application/json 视为在线且鉴权通过（防 Web SPA text/html 误判）
+   * - 401 / 403 视为在线但需鉴权
    */
   public async checkHealth(): Promise<HealthCheckResult> {
     const startAt: number = Date.now();
     try {
-      const raw: RestRawResponse = await this.restClient.requestRaw('GET', '/global/health');
+      const raw: RestRawResponse = await this.restClient.requestRaw('GET', '/session');
       if (raw.statusCode === 200) {
-        let healthDto: GlobalHealthDto | undefined = undefined;
-        const trimmed: string = raw.bodyText.trim();
-        if (trimmed.length > 0) {
-          try {
-            healthDto = JSON.parse(trimmed) as GlobalHealthDto;
-          } catch {
-            healthDto = undefined;
-          }
+        if (!HttpHeaderUtils.isJsonContentType(raw.contentType)) {
+          return {
+            reachable: false,
+            requiresAuth: false,
+            statusCode: raw.statusCode,
+            rttMs: raw.rttMs,
+            contentType: raw.contentType
+          };
         }
         return {
           reachable: true,
           requiresAuth: false,
           statusCode: 200,
           rttMs: raw.rttMs,
-          health: healthDto
+          contentType: raw.contentType,
+          health: {
+            healthy: true,
+            version: 'opencode'
+          }
         };
       }
 
@@ -164,7 +183,8 @@ export class LanOpenCodeClient implements IOpenCodeClient {
           reachable: true,
           requiresAuth: true,
           statusCode: raw.statusCode,
-          rttMs: raw.rttMs
+          rttMs: raw.rttMs,
+          contentType: raw.contentType
         };
       }
 
@@ -172,7 +192,8 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         reachable: false,
         requiresAuth: false,
         statusCode: raw.statusCode,
-        rttMs: raw.rttMs
+        rttMs: raw.rttMs,
+        contentType: raw.contentType
       };
     } catch (err) {
       if (err instanceof LanGuardError) {
@@ -190,36 +211,67 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   }
 
   /**
-   * API-02: GET /session 拉取会话列表，按 time.updated 倒序返回
+   * API-02: GET /api/session 拉取会话列表
+   * 兼容分页包裹结构 { data: [...], cursor } 与直接数组结构，按 time.updated 倒序返回
    */
   public async listSessions(): Promise<SessionDto[]> {
-    const sessions: SessionDto[] = await this.restClient.getJson<SessionDto[]>('/session');
-    const copy: SessionDto[] = sessions.slice();
-    copy.sort((a: SessionDto, b: SessionDto): number => {
+    const rawPayload: Object = await this.restClient.getJson<Object>('/session');
+    return LanOpenCodeClient.normalizeSessionCollection(rawPayload);
+  }
+
+  /**
+   * 纯函数解析并归一化 /api/session 响应 JSON 文本（供单测与上层复用）
+   */
+  public static parseSessionListJson(jsonText: string): SessionDto[] {
+    const parsed: Object = JSON.parse(jsonText) as Object;
+    return LanOpenCodeClient.normalizeSessionCollection(parsed);
+  }
+
+  /**
+   * 纯函数归一化会话集合：兼容 Array.isArray(raw) ? raw : raw.data，提取 location.directory ?? directory
+   */
+  public static normalizeSessionCollection(rawPayload: Object): SessionDto[] {
+    let rawList: SessionDto[] = [];
+    if (Array.isArray(rawPayload)) {
+      rawList = rawPayload as SessionDto[];
+    } else {
+      const page: SessionListPageDto = rawPayload as SessionListPageDto;
+      if (page.data !== undefined && Array.isArray(page.data)) {
+        rawList = page.data;
+      }
+    }
+
+    const normalized: SessionDto[] = [];
+    for (let i: number = 0; i < rawList.length; i++) {
+      normalized.push(LanOpenCodeClient.normalizeSessionDto(rawList[i]));
+    }
+
+    normalized.sort((a: SessionDto, b: SessionDto): number => {
       const timeA: number = a.time !== undefined ? a.time.updated : 0;
       const timeB: number = b.time !== undefined ? b.time.updated : 0;
       return timeB - timeA;
     });
-    return copy;
+    return normalized;
   }
 
   /**
-   * API-03: POST /session 创建新会话
+   * API-03: POST /api/session 创建新会话
    */
   public async createSession(request?: CreateSessionRequestDto): Promise<SessionDto> {
     const body: CreateSessionRequestDto = request ?? {};
-    return await this.restClient.postJson<SessionDto>('/session', body);
+    const created: SessionDto = await this.restClient.postJson<SessionDto>('/session', body);
+    return LanOpenCodeClient.normalizeSessionDto(created);
   }
 
   /**
-   * API-04: GET /session/status 批量获取各会话 idle / busy / retry 运行态
+   * API-04: GET /api/session/status 批量获取各会话 idle / busy / retry 运行态
    */
   public async getSessionStatuses(): Promise<Record<string, SessionStatusDto>> {
     return await this.restClient.getJson<Record<string, SessionStatusDto>>('/session/status');
   }
 
   /**
-   * API-05: GET /session/:id/message 拉取会话完整历史消息与 Parts 快照，并同步流式差分水位
+   * API-05: GET /api/session/:id/message 拉取会话完整历史消息与 Parts 快照，并同步流式差分水位
    */
   public async getSessionMessages(sessionId: string): Promise<SessionMessageEnvelopeDto[]> {
     const encodedId: string = encodeURIComponent(sessionId);
@@ -242,7 +294,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   }
 
   /**
-   * API-06: POST /session/:id/prompt_async 异步发送指令（返回 204，杜绝长同步超时）
+   * API-06: POST /api/session/:id/prompt_async 异步发送指令（返回 204，杜绝长同步超时）
    */
   public async promptAsync(sessionId: string, text: string, options?: PromptAsyncOptionsDto): Promise<void> {
     const encodedId: string = encodeURIComponent(sessionId);
@@ -262,7 +314,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   }
 
   /**
-   * API-07: POST /session/:id/abort 中断正在生成的会话任务
+   * API-07: POST /api/session/:id/abort 中断正在生成的会话任务
    */
   public async abortSession(sessionId: string): Promise<boolean> {
     const encodedId: string = encodeURIComponent(sessionId);
@@ -284,7 +336,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   }
 
   /**
-   * API-08: GET /session/:id/diff 获取会话代码变更列表（兼容 file/path、diff/patch 与 before/after）
+   * API-08: GET /api/session/:id/diff 获取会话代码变更列表（兼容 file/path、diff/patch 与 before/after）
    */
   public async getSessionDiff(sessionId: string): Promise<FileDiffDto[]> {
     const encodedId: string = encodeURIComponent(sessionId);
@@ -311,7 +363,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   }
 
   /**
-   * API-09: GET /permission 拉取服务端所有待处理权限请求
+   * API-09: GET /api/permission 拉取服务端所有待处理权限请求
    */
   public async listPendingPermissions(): Promise<PermissionRequestDto[]> {
     const rawList: RawPermissionRequestDto[] = await this.restClient.getJson<RawPermissionRequestDto[]>('/permission');
@@ -326,7 +378,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   }
 
   /**
-   * API-10: POST /permission/:requestID/reply 提交权限决策（once | always | reject）
+   * API-10: POST /api/permission/:requestID/reply 提交权限决策（once | always | reject）
    */
   public async replyPermission(requestId: string, reply: PermissionDecision, message?: string): Promise<void> {
     const encodedId: string = encodeURIComponent(requestId);
@@ -368,7 +420,8 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   }
 
   /**
-   * 将单帧原始 SSE 事件归一化为 0..N 条 NormalizedSseEvent（兼容 /event 与 /global/event 及双增量通道）
+   * 将单帧原始 SSE 事件归一化为 0..N 条 NormalizedSseEvent
+   * 载荷字段按优先级兼容：raw.data ?? raw.properties ?? raw.payload（同时支持 /global/event 嵌套 payload）
    */
   public normalizeSseFrame(frame: RawSseFrame): NormalizedSseEvent[] {
     const trimmedData: string = frame.data.trim();
@@ -384,17 +437,34 @@ export class LanOpenCodeClient implements IOpenCodeClient {
     }
 
     let rawType: string = frame.event;
-    let props: SseWirePropertiesDto | undefined = envelope.properties;
+    let props: SseWirePropertiesDto | undefined = undefined;
     const directory: string | undefined = envelope.directory;
+    let effectiveEventId: string | undefined = frame.id ?? envelope.id;
 
-    // 兼容 /global/event 包裹格式：{ directory, payload: { type, properties } }
-    if (envelope.payload !== undefined && envelope.payload.type !== undefined && envelope.payload.type.length > 0) {
+    // 情况 A: 顶层未给 type，由 /global/event 的 payload 嵌套包裹 { directory, payload: { type, data | properties } }
+    if (
+      (envelope.type === undefined || envelope.type.length === 0) &&
+      envelope.payload !== undefined &&
+      envelope.payload.type !== undefined &&
+      envelope.payload.type.length > 0
+    ) {
       rawType = envelope.payload.type;
-      props = envelope.payload.properties;
-    } else if (envelope.type !== undefined && envelope.type.length > 0) {
-      // /event 直接格式：{ type, properties }
-      rawType = envelope.type;
-      props = envelope.properties;
+      props = LanOpenCodeClient.unwrapNestedPayloadProps(envelope.payload);
+      if (effectiveEventId === undefined) {
+        effectiveEventId = envelope.payload.id;
+      }
+    } else {
+      // 情况 B: 顶层含 type（如实测 /api/event: { id, type, data } 或 { type, properties } 或 { type, payload }）
+      if (envelope.type !== undefined && envelope.type.length > 0) {
+        rawType = envelope.type;
+      }
+      if (envelope.data !== undefined) {
+        props = envelope.data;
+      } else if (envelope.properties !== undefined) {
+        props = envelope.properties;
+      } else if (envelope.payload !== undefined) {
+        props = LanOpenCodeClient.unwrapNestedPayloadProps(envelope.payload);
+      }
     }
 
     const out: NormalizedSseEvent[] = [];
@@ -404,7 +474,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         kind: 'server.connected',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id
+        lastEventId: effectiveEventId
       });
       return out;
     }
@@ -414,7 +484,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         kind: 'server.heartbeat',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id
+        lastEventId: effectiveEventId
       });
       return out;
     }
@@ -437,7 +507,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
           kind: 'message.text.delta',
           rawType: rawType,
           directory: directory,
-          lastEventId: frame.id,
+          lastEventId: effectiveEventId,
           sessionId: sessionId,
           messageId: messageId,
           partId: partId,
@@ -451,7 +521,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
 
     // 兜底差分通道 + Part 状态更新：message.part.updated
     if (rawType === 'message.part.updated') {
-      const part: MessagePartDto | undefined = props?.part;
+      const part: MessagePartDto | undefined = LanOpenCodeClient.extractMessagePartFromProps(props);
       if (part === undefined) {
         return out;
       }
@@ -469,7 +539,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
             kind: 'message.text.delta',
             rawType: rawType,
             directory: directory,
-            lastEventId: frame.id,
+            lastEventId: effectiveEventId,
             sessionId: part.sessionID,
             messageId: part.messageID,
             partId: part.id,
@@ -484,7 +554,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         kind: 'message.part.updated',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id,
+        lastEventId: effectiveEventId,
         sessionId: part.sessionID,
         messageId: part.messageID,
         partId: part.id,
@@ -504,7 +574,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         kind: 'message.part.removed',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id,
+        lastEventId: effectiveEventId,
         sessionId: props?.sessionID,
         messageId: messageId,
         partId: partId
@@ -513,13 +583,12 @@ export class LanOpenCodeClient implements IOpenCodeClient {
     }
 
     if (rawType === 'message.updated') {
-      const msgInfo: MessageInfoDto | undefined =
-        props?.info !== undefined ? (props.info as MessageInfoDto) : undefined;
+      const msgInfo: MessageInfoDto | undefined = LanOpenCodeClient.extractMessageInfoFromProps(props);
       out.push({
         kind: 'message.updated',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id,
+        lastEventId: effectiveEventId,
         sessionId: msgInfo?.sessionID ?? props?.sessionID,
         messageId: msgInfo?.id ?? props?.messageID,
         messageInfo: msgInfo
@@ -532,7 +601,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         kind: 'message.removed',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id,
+        lastEventId: effectiveEventId,
         sessionId: props?.sessionID,
         messageId: props?.messageID
       });
@@ -540,13 +609,12 @@ export class LanOpenCodeClient implements IOpenCodeClient {
     }
 
     if (rawType === 'session.created' || rawType === 'session.updated') {
-      const sessionInfo: SessionDto | undefined =
-        props?.info !== undefined ? (props.info as SessionDto) : undefined;
+      const sessionInfo: SessionDto | undefined = LanOpenCodeClient.extractSessionFromProps(props);
       out.push({
         kind: 'session.updated',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id,
+        lastEventId: effectiveEventId,
         sessionId: sessionInfo?.id ?? props?.sessionID,
         session: sessionInfo
       });
@@ -554,13 +622,12 @@ export class LanOpenCodeClient implements IOpenCodeClient {
     }
 
     if (rawType === 'session.deleted') {
-      const sessionInfo: SessionDto | undefined =
-        props?.info !== undefined ? (props.info as SessionDto) : undefined;
+      const sessionInfo: SessionDto | undefined = LanOpenCodeClient.extractSessionFromProps(props);
       out.push({
         kind: 'session.deleted',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id,
+        lastEventId: effectiveEventId,
         sessionId: sessionInfo?.id ?? props?.sessionID,
         session: sessionInfo
       });
@@ -568,13 +635,20 @@ export class LanOpenCodeClient implements IOpenCodeClient {
     }
 
     if (rawType === 'session.status') {
+      let statusDto: SessionStatusDto | undefined = props?.status;
+      if (
+        statusDto === undefined &&
+        (props?.type === 'idle' || props?.type === 'busy' || props?.type === 'retry')
+      ) {
+        statusDto = { type: props.type as SessionRunState };
+      }
       out.push({
         kind: 'session.status',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id,
+        lastEventId: effectiveEventId,
         sessionId: props?.sessionID,
-        sessionStatus: props?.status
+        sessionStatus: statusDto
       });
       return out;
     }
@@ -585,7 +659,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         kind: 'session.status',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id,
+        lastEventId: effectiveEventId,
         sessionId: props?.sessionID,
         sessionStatus: idleStatus
       });
@@ -597,7 +671,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         kind: 'session.diff',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id,
+        lastEventId: effectiveEventId,
         sessionId: props?.sessionID,
         diffs: props?.diff
       });
@@ -609,7 +683,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         kind: 'session.error',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id,
+        lastEventId: effectiveEventId,
         sessionId: props?.sessionID,
         error: props?.error
       });
@@ -625,7 +699,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
           kind: 'permission.asked',
           rawType: rawType,
           directory: directory,
-          lastEventId: frame.id,
+          lastEventId: effectiveEventId,
           sessionId: permDto.sessionID,
           permissionRequest: permDto,
           permissionRequestId: permDto.id
@@ -640,7 +714,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         kind: 'permission.replied',
         rawType: rawType,
         directory: directory,
-        lastEventId: frame.id,
+        lastEventId: effectiveEventId,
         sessionId: props?.sessionID,
         permissionRequestId: reqId,
         permissionReply: props?.reply
@@ -652,7 +726,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       kind: 'raw.unknown',
       rawType: rawType,
       directory: directory,
-      lastEventId: frame.id,
+      lastEventId: effectiveEventId,
       sessionId: props?.sessionID
     });
     return out;
@@ -689,6 +763,93 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       }
     }
     this.partTextLengths.set(key, length);
+  }
+
+  private static unwrapNestedPayloadProps(payload: SseDirectPayloadDto): SseWirePropertiesDto {
+    if (payload.data !== undefined) {
+      return payload.data;
+    }
+    if (payload.properties !== undefined) {
+      return payload.properties;
+    }
+    return payload;
+  }
+
+  private static normalizeSessionDto(raw: SessionDto): SessionDto {
+    const resolvedDir: string = raw.location?.directory ?? raw.directory ?? '';
+    const safeTime: SessionTimeDto = raw.time ?? { created: 0, updated: 0 };
+    const safeTitle: string = typeof raw.title === 'string' ? raw.title : '';
+    return {
+      id: raw.id,
+      projectID: raw.projectID,
+      directory: resolvedDir,
+      location: raw.location,
+      parentID: raw.parentID,
+      title: safeTitle,
+      version: raw.version,
+      time: safeTime,
+      summary: raw.summary,
+      share: raw.share,
+      revert: raw.revert
+    };
+  }
+
+  private static extractSessionFromProps(props?: SseWirePropertiesDto): SessionDto | undefined {
+    if (props === undefined) {
+      return undefined;
+    }
+    if (props.info !== undefined) {
+      return LanOpenCodeClient.normalizeSessionDto(props.info as SessionDto);
+    }
+    if (props.id !== undefined) {
+      return LanOpenCodeClient.normalizeSessionDto(props as Object as SessionDto);
+    }
+    return undefined;
+  }
+
+  private static extractMessageInfoFromProps(props?: SseWirePropertiesDto): MessageInfoDto | undefined {
+    if (props === undefined) {
+      return undefined;
+    }
+    if (props.info !== undefined) {
+      return props.info as MessageInfoDto;
+    }
+    if (props.id !== undefined && props.role !== undefined && props.sessionID !== undefined) {
+      return {
+        id: props.id,
+        sessionID: props.sessionID,
+        role: props.role,
+        error: props.error
+      };
+    }
+    return undefined;
+  }
+
+  private static extractMessagePartFromProps(props?: SseWirePropertiesDto): MessagePartDto | undefined {
+    if (props === undefined) {
+      return undefined;
+    }
+    if (props.part !== undefined) {
+      return props.part;
+    }
+    if (
+      props.id !== undefined &&
+      props.sessionID !== undefined &&
+      props.messageID !== undefined &&
+      props.type !== undefined
+    ) {
+      return {
+        id: props.id,
+        sessionID: props.sessionID,
+        messageID: props.messageID,
+        type: props.type,
+        text: props.text,
+        tool: typeof props.tool === 'string' ? props.tool : undefined,
+        callID: props.callID,
+        state: props.state
+      };
+    }
+    return undefined;
   }
 
   private static buildPartKey(messageId: string, partId: string, field: string): string {
@@ -733,6 +894,10 @@ export class LanOpenCodeClient implements IOpenCodeClient {
     if (props.info !== undefined) {
       return props.info as RawPermissionRequestDto;
     }
+    let toolRef: PermissionToolRefDto | undefined = props.toolRef;
+    if (toolRef === undefined && props.tool !== undefined && typeof props.tool === 'object') {
+      toolRef = props.tool as PermissionToolRefDto;
+    }
     return {
       id: props.id,
       requestID: props.requestID,
@@ -744,7 +909,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       pattern: props.pattern,
       metadata: props.metadata,
       always: props.always,
-      tool: props.tool,
+      tool: toolRef,
       time: props.time
     };
   }

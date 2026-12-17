@@ -29,6 +29,7 @@ export type {
   LanProbeOptions,
   LanProbeSummary,
   LanProbeWinner,
+  ProbeResponseVerdict,
   RankedEndpointCandidate,
   RejectedEndpointCandidate
 } from './src/main/ets/probe/LanEndpointProber';
@@ -43,7 +44,9 @@ export {
 
 export type {
   RcpSseTransportCallbacks,
-  RcpSseTransportRequest
+  RcpSseTransportRequest,
+  SseHeaderVerdict,
+  SseResponseOutcome
 } from './src/main/ets/sse/RcpSseTransport';
 
 export {
@@ -53,6 +56,14 @@ export {
 export type {
   SseConnectionManagerOptions
 } from './src/main/ets/sse/SseConnectionManager';
+
+export {
+  HttpHeaderUtils
+} from './src/main/ets/client/HttpHeaderUtils';
+
+export type {
+  HeaderDictionary
+} from './src/main/ets/client/HttpHeaderUtils';
 
 export {
   OpenCodeHttpError,

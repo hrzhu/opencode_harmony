@@ -1,4 +1,5 @@
 export {
+  DEFAULT_API_PREFIX,
   DEFAULT_BASIC_AUTH_USERNAME,
   DEFAULT_OPENCODE_PORT
 } from './src/main/ets/store/ServerProfile';
@@ -37,7 +38,10 @@ export type {
   RawPermissionRequestDto,
   RawSessionMessageItemDto,
   RawSseFrame,
+  SessionCursorDto,
   SessionDto,
+  SessionListPageDto,
+  SessionLocationDto,
   SessionMessageEnvelopeDto,
   SessionRevertDto,
   SessionRunState,

@@ -1,5 +1,12 @@
 import { describe, it, expect } from '@ohos/hypium';
-import { LanEndpointProber, RankedEndpointCandidate } from '../main/ets/probe/LanEndpointProber';
+import { HeaderDictionary } from '../main/ets/client/HttpHeaderUtils';
+import { RcpRestClient } from '../main/ets/client/RcpRestClient';
+import {
+  LanEndpointProber,
+  ProbeResponseVerdict,
+  RankedEndpointCandidate
+} from '../main/ets/probe/LanEndpointProber';
+import { RcpSseTransport, SseHeaderVerdict } from '../main/ets/sse/RcpSseTransport';
 
 export default function lanEndpointProberTest(): void {
   describe('LanEndpointProberTest', () => {
@@ -67,6 +74,74 @@ export default function lanEndpointProberTest(): void {
       expect(rankedNoLoopback[0].affinityScore).assertEqual(100);
       expect(rankedNoLoopback[1].baseUrl).assertEqual('http://172.17.0.2:4096');
       expect(rankedNoLoopback[1].affinityScore).assertEqual(-20);
+    });
+
+    it('validates_probe_json_content_type_and_rejects_web_spa_html_200', 0, () => {
+      const jsonHeaders: HeaderDictionary = {
+        'Content-Type': 'application/json; charset=utf-8'
+      };
+      const okJson: ProbeResponseVerdict = LanEndpointProber.evaluateProbeResponse(200, jsonHeaders);
+      expect(okJson.accepted).assertTrue();
+      expect(okJson.requiresAuth).assertFalse();
+
+      const htmlHeaders: HeaderDictionary = {
+        'content-type': 'text/html; charset=utf-8'
+      };
+      const fakeHtml200: ProbeResponseVerdict = LanEndpointProber.evaluateProbeResponse(200, htmlHeaders);
+      expect(fakeHtml200.accepted).assertFalse();
+
+      const emptyHeaders: HeaderDictionary = {};
+      const missingCt200: ProbeResponseVerdict = LanEndpointProber.evaluateProbeResponse(200, emptyHeaders);
+      expect(missingCt200.accepted).assertFalse();
+
+      const authRequired401: ProbeResponseVerdict = LanEndpointProber.evaluateProbeResponse(401, emptyHeaders);
+      expect(authRequired401.accepted).assertTrue();
+      expect(authRequired401.requiresAuth).assertTrue();
+
+      const notFound404: ProbeResponseVerdict = LanEndpointProber.evaluateProbeResponse(404, jsonHeaders);
+      expect(notFound404.accepted).assertFalse();
+    });
+
+    it('Applies_default_api_prefix_and_enforces_sse_event_stream_content_type', 0, () => {
+      const defaultRest: RcpRestClient = new RcpRestClient({
+        baseUrl: 'http://192.168.1.20:4096'
+      });
+      expect(defaultRest.getApiPrefix()).assertEqual('/api');
+      expect(defaultRest.buildEndpointUrl('/session')).assertEqual('http://192.168.1.20:4096/api/session');
+      defaultRest.close();
+
+      const customNoPrefixRest: RcpRestClient = new RcpRestClient({
+        baseUrl: 'http://192.168.1.20:4096',
+        apiPrefix: ''
+      });
+      expect(customNoPrefixRest.getApiPrefix()).assertEqual('');
+      expect(customNoPrefixRest.buildEndpointUrl('/session')).assertEqual('http://192.168.1.20:4096/session');
+      customNoPrefixRest.close();
+
+      const resolvedSse = RcpSseTransport.resolveTargetUrl({
+        baseUrl: 'http://192.168.1.20:4096'
+      });
+      expect(resolvedSse.normalizedFullUrl).assertEqual('http://192.168.1.20:4096/api/event');
+
+      const sseOkHeaders: HeaderDictionary = {
+        'Content-Type': 'text/event-stream; charset=utf-8'
+      };
+      const sseConnected: SseHeaderVerdict = RcpSseTransport.evaluateResponseHeaders(200, sseOkHeaders);
+      expect(sseConnected.outcome).assertEqual('connected');
+
+      const sseHtmlHeaders: HeaderDictionary = {
+        'content-type': 'text/html'
+      };
+      const sseHtmlFatal: SseHeaderVerdict = RcpSseTransport.evaluateResponseHeaders(200, sseHtmlHeaders);
+      expect(sseHtmlFatal.outcome).assertEqual('fatal');
+      expect(sseHtmlFatal.isAuthError).assertFalse();
+
+      const sse401Fatal: SseHeaderVerdict = RcpSseTransport.evaluateResponseHeaders(401, {});
+      expect(sse401Fatal.outcome).assertEqual('fatal');
+      expect(sse401Fatal.isAuthError).assertTrue();
+
+      const sse503Retry: SseHeaderVerdict = RcpSseTransport.evaluateResponseHeaders(503, {});
+      expect(sse503Retry.outcome).assertEqual('retryable');
     });
   });
 }

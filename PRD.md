@@ -4,7 +4,7 @@
 
 > \*\*应用名称\*\*：Opencode Remote（桌面图标名与系统应用名统一）
 
-> \*\*文档状态\*\*：v1.0.1 基线定稿（面向 Antigravity AI 编码执行）
+> \*\*文档状态\*\*：v1.0.2 联调同步稿（面向 Antigravity AI 编码执行）
 
 > \*\*移植参考\*\*：`https://github.com/anomalyco/opencode-mobile/tree/android/v0.9.9`
 
@@ -408,33 +408,33 @@ OpencodeRemote/
 
 
 
-所有请求按需注入 `Authorization` 头及可选工作区头 `x-opencode-directory`。底层 `RcpRestClient` 预留 `apiPrefix`（默认 `""`，兼容未来带 `/api` 前缀的服务端变体）。
+所有请求按需注入 `Authorization` 头及可选工作区头 `x-opencode-directory`。底层 `RcpRestClient`、`RcpSseTransport`、`LanEndpointProber` 与 `LanOpenCodeClient` 默认启用 `apiPrefix = '/api'`（避免无前缀路径命中 Web SPA 的 `text/html`，同时保留可配置项以兼容自定义反代前缀）。
 
 
 
-| 编号 | 端点 | 用途与关键契约 |
+| 编号 | 端点（含默认 `/api` 前缀） | 用途与关键契约 |
 
 | :--- | :--- | :--- |
 
-| API-01 | `GET /global/health` | 连通性与版本探测；`200` 正常，`401` 视为在线但需鉴权 |
+| API-01 | `GET /api/session` | 连通性与鉴权探测（实测服务端无 `/global/health`）；`200` 且响应头 `Content-Type` 含 `application/json` 视为在线通过，`401` 视为在线但需鉴权 |
 
-| API-02 | `GET /session` | 拉取会话列表，按 `time.updated` 倒序展示 |
+| API-02 | `GET /api/session` | 拉取会话列表；兼容分页包裹 `{"data": \[...], "cursor": {...}}` 与数组结构，工作区目录兼容 `location.directory ?? directory`，按 `time.updated` 倒序展示 |
 
-| API-03 | `POST /session` | 创建新会话（请求体 `{ title?, parentID? }`） |
+| API-03 | `POST /api/session` | 创建新会话（请求体 `{ title?, parentID? }`） |
 
-| API-04 | `GET /session/status` | 批量获取各会话 `idle / busy / retry` 运行态 |
+| API-04 | `GET /api/session/status` | 批量获取各会话 `idle / busy / retry` 运行态 |
 
-| API-05 | `GET /session/:id/message` | 拉取会话完整历史消息与 Parts 快照（水合与重连对账用） |
+| API-05 | `GET /api/session/:id/message` | 拉取会话完整历史消息与 Parts 快照（水合与重连对账用） |
 
-| API-06 | `POST /session/:id/prompt\_async` | 异步发送指令（`{ parts: \[{ type: 'text', text }] }`），返回 `204`，杜绝长同步超时 |
+| API-06 | `POST /api/session/:id/prompt\_async` | 异步发送指令（`{ parts: \[{ type: 'text', text }] }`），返回 `204`，杜绝长同步超时 |
 
-| API-07 | `POST /session/:id/abort` | 中断正在生成的会话任务 |
+| API-07 | `POST /api/session/:id/abort` | 中断正在生成的会话任务 |
 
-| API-08 | `GET /session/:id/diff` | 获取会话代码变更列表（兼容 `diff`/`patch` 及 `before`/`after` 降级） |
+| API-08 | `GET /api/session/:id/diff` | 获取会话代码变更列表（兼容 `diff`/`patch` 及 `before`/`after` 降级） |
 
-| API-09 | `GET /permission` | 拉取服务端所有待处理权限请求（前台重连对账防遗漏） |
+| API-09 | `GET /api/permission` | 拉取服务端所有待处理权限请求（前台重连对账防遗漏） |
 
-| API-10 | `POST /permission/:requestID/reply` | 提交权限决策（请求体 `{ reply: 'once' \\| 'always' \\| 'reject', message? }`） |
+| API-10 | `POST /api/permission/:requestID/reply` | 提交权限决策（请求体 `{ reply: 'once' \\| 'always' \\| 'reject', message? }`） |
 
 
 
@@ -442,21 +442,21 @@ OpencodeRemote/
 
 
 
-1\. \*\*零内存缓冲流式接收（`RcpSseTransport`）\*\*：
+1\. \*\*零内存缓冲流式接收与防死循环保护（`RcpSseTransport`）\*\*：
 
-&#x20;  \* 必须通过 `request.destination = { kind: 'stream', stream: writeStream }` 接收二进制分片，严禁将整个长连接缓存到 `response.body` 引发 OOM。
+&#x20;  \* 默认订阅 `/api/event`（受 `apiPrefix` 控制），必须通过 `request.destination = { kind: 'stream', stream: writeStream }` 接收二进制分片，严禁将整个长连接缓存到 `response.body` 引发 OOM。
 
 &#x20;  \* 超时配置：`connectMs: 10000`、`transferMs: 0`（关闭总传输超时）、`inactivityMs: 45000`（配合服务端心跳检测 TCP 半开假死）。
 
-&#x20;  \* 鉴权错误（HTTP `401` / `403` / `404`）标记为致命错误并停止退避重试，通知 UI 引导重新配对或更新密码。
+&#x20;  \* \*\*协议与鉴权致命拦截\*\*：建链必须同时满足 HTTP `2xx` 且响应头 `Content-Type` 包含 `text/event-stream` 后才回调 `CONNECTED`；若收到 `text/html`（误命中 Web SPA 页面）或 HTTP `401` / `403` / `404`，一律标记为致命错误并立即停止退避重试，避免毫秒级死循环重连。
 
-2\. \*\*增量解析器（`SseStreamParser`）\*\*：
+2\. \*\*增量解析器与多格式事件归一化（`SseStreamParser` \& `LanOpenCodeClient`）\*\*：
 
 &#x20;  \* 单连接复用同一个 `util.TextDecoder.create('utf-8', { ignoreBOM: true })`，每次分片调用 `decodeToString(u8, { stream: true })`，彻底消除中文/Emoji 跨 TCP 包乱码。
 
 &#x20;  \* 正确处理跨分片 `\\r\\n` 换行、多行 `data:` 拼接、`:` 注释心跳行、`id:`（缓存 `Last-Event-ID`）与 `retry:` 字段。
 
-&#x20;  \* 兼容 `/event`（`{ type, properties }`）与 `/global/event`（`{ directory, payload }`）两种包裹结构；文本增量同时消费 `message.part.delta` 主通道和 `message.part.updated` 长度差分兜底通道。
+&#x20;  \* 同时兼容实测 `/api/event`（`{ id, type, data }`）、旧版 `/event`（`{ type, properties }`）与 `/api/global/event`（`{ directory, payload }`）包裹结构，载荷字段按 `raw.data ?? raw.properties ?? raw.payload` 优先级提取；文本增量同时消费 `message.part.delta` 主通道和 `message.part.updated` 长度差分兜底通道。
 
 3\. \*\*前后台切换与网络感知重连（`SseConnectionManager`）\*\*：
 
@@ -464,7 +464,7 @@ OpencodeRemote/
 
 &#x20;  \* \*\*切后台\*\*：启动 \*\*5 秒宽限期\*\*；宽限期内切回前台不断链，仅做轻量对账；超过 5 秒主动 `abort()` 挂起连接进入 `SUSPENDED\_BACKGROUND` 状态节省电量。
 
-&#x20;  \* \*\*回前台 / 断线重连\*\*：立刻重置退避计数发起建链；连接恢复后触发 `onReconcileNeeded`，执行单飞对账（并发拉取 `GET /session`、`GET /permission` 与当前活跃会话 `GET /session/:id/message`）弥补断线窗口事件缺失。
+&#x20;  \* \*\*回前台 / 断线重连\*\*：立刻重置退避计数发起建链；连接恢复后触发 `onReconcileNeeded`，执行单飞对账（并发拉取 `GET /api/session`、`GET /api/permission` 与当前活跃会话 `GET /api/session/:id/message`）弥补断线窗口事件缺失。
 
 &#x20;  \* \*\*退避策略\*\*：带随机抖动（0–500ms）的指数退避，初始 1000ms，上限 30000ms；无网络时暂停计时器等待 `netAvailable` 唤醒。
 
@@ -494,13 +494,13 @@ OpencodeRemote/
 
 &#x20; \* 仅在 `ConnectPage` 处于前台（`onShown`）时启动监听 `\_http.\_tcp`，离开页面（`onHidden` / `onWillDisappear`）立刻 `stopSearchingMDNS()`。
 
-&#x20; \* 采用“名称含 `opencode` 初筛 -> 串行队列 `mdns.resolveLocalService` -> `LanAddressGuard` 私网校验 -> 静默单点 `/global/health` 验真并展示 RTT（ms）”流程，过滤局域网其他设备。
+&#x20; \* 采用“名称含 `opencode` 初筛 -> 串行队列 `mdns.resolveLocalService` -> `LanAddressGuard` 私网校验 -> 静默单点 `/api/session`（校验 `200 + application/json` 或 `401`）验真并展示 RTT（ms）”流程，过滤局域网其他设备。
 
 \* \*\*多网卡并发竞速探测（`LanEndpointProber`）\*\*
 
 &#x20; \* 先用本机 IPv4 子网做亲和度排序：同 `/24` 网段（+100）-> `192.168.\*`（+60）-> `10.\*`（+50）-> `.local`（+30）-> 其他 `172.16–31.\*`（+20）-> IPv6（+5）-> Docker 默认网桥 `172.17.\*`（-20）。
 
-&#x20; \* \*\*只读探测与单次配对严格解耦\*\*：仅对 `GET /global/health` 并发竞速（`connectMs: 1800`、`transferMs: 2500`），首个返回 `200` 或 `401` 的地址胜出并立即取消其余在途请求；确定唯一胜出地址后再单通道提交一次性配对码（防止多网卡双通冲废单次有效的 `code`）。
+&#x20; \* \*\*只读探测与单次配对严格解耦\*\*：仅对 `GET /api/session` 并发竞速（`connectMs: 1800`、`transferMs: 2500`），首个返回 `200`（且 `Content-Type` 包含 `application/json`，严防 Web SPA `text/html` 误判）或 `401` 的地址胜出并立即取消其余在途请求；确定唯一胜出地址后再单通道提交一次性配对码（防止多网卡双通冲废单次有效的 `code`）。
 
 \* \*\*入口 3：手动输入与 401 鉴权承接\*\*
 
@@ -702,7 +702,7 @@ Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测�
 
 &#x20; \* 通过单元测试覆盖：`LanAddressGuard` 拦截全部公网地址；`SseStreamParser` 正确拼接跨分片 UTF-8 中文/Emoji 与跨包 `\\r\\n`；`LanEndpointProber` 正确按网段排序。
 
-&#x20; \* 真机或联调环境下成功连上局域网 `opencode serve` 并实时打印 `/event` 增量事件。
+&#x20; \* 真机或联调环境下成功连上局域网 `opencode serve` 并实时打印 `/api/event` 增量事件。
 
 
 
@@ -783,4 +783,6 @@ Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测�
 | v1.0.0 | 2026-12-16 | 初版定稿：确立纯手机端、纯局域网架构，移除离线演示模式与应用市场提审清单，明确 API 20 与双 Skill 执行约束 | 全文 | Gemini |
 
 | v1.0.1 | 2026-12-16 | 确定应用名称为 `Opencode Remote` 并补充 `AppScope`/`entry` 多语言资源配置；明确 Windows 开发环境与全模块纯 ArkTS（不启用 Native）约束 | 顶部元信息、1.2、2.1、3.1–3.3、5.3、5.7、8 | Gemini |
+
+| v1.0.2 | 2026-12-17 | 根据真机与 `opencode serve` 实测联调结果修正协议层：默认启用 `apiPrefix = '/api'`；探测路径改为 `GET /api/session` 并增加 `Content-Type: application/json` 防 HTML 误判；SSE 建链增加 `Content-Type: text/event-stream` 校验及 `text/html` 致命终止保护；会话列表兼容 `{ data, cursor }` 分页包裹与 `location.directory`；SSE 事件归一化兼容 `{ id, type, data }` 载荷结构 | 4.1、4.2、5.1、8、10 / `core\_model`、`core\_net` | Gemini 4 Carbon |
 

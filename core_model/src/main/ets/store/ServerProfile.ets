@@ -17,6 +17,11 @@ export const DEFAULT_BASIC_AUTH_USERNAME: string = 'opencode';
 export const DEFAULT_OPENCODE_PORT: number = 4096;
 
 /**
+ * 默认 OpenCode REST / SSE API 路由前缀（避免命中无前缀 Web SPA HTML）
+ */
+export const DEFAULT_API_PREFIX: string = '/api';
+
+/**
  * 保存在硬件安全区（AssetStoreKit）中的极简凭据模型
  * 序列化后字节长度严格小于 1024 字节
  */

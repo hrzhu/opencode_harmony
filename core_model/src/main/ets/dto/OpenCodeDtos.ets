@@ -28,7 +28,7 @@ export type PermissionDecision = 'once' | 'always' | 'reject';
 export type FileDiffStatus = 'added' | 'modified' | 'deleted' | 'renamed';
 
 /**
- * API-01: GET /global/health 响应体
+ * API-01: 连通性与鉴权探测结果（通过 GET /api/session 探测）
  */
 export interface GlobalHealthDto {
   healthy: boolean;
@@ -36,14 +36,30 @@ export interface GlobalHealthDto {
 }
 
 /**
- * 连通性探测与健康检查封装结果
+ * 连通性探测与鉴权检查封装结果
  */
 export interface HealthCheckResult {
   reachable: boolean;
   requiresAuth: boolean;
   statusCode: number;
   rttMs: number;
+  contentType?: string;
   health?: GlobalHealthDto;
+}
+
+/**
+ * 会话工作区位置元数据（GET /api/session -> location.directory）
+ */
+export interface SessionLocationDto {
+  directory?: string;
+}
+
+/**
+ * 会话列表分页游标元数据（GET /api/session -> cursor）
+ */
+export interface SessionCursorDto {
+  previous?: string | null;
+  next?: string | null;
 }
 
 /**
@@ -84,12 +100,13 @@ export interface SessionRevertDto {
 }
 
 /**
- * API-02 / API-03: 会话实体 DTO（GET /session, POST /session）
+ * API-02 / API-03: 会话实体 DTO（GET /api/session, POST /api/session）
  */
 export interface SessionDto {
   id: string;
   projectID?: string;
   directory?: string;
+  location?: SessionLocationDto;
   parentID?: string;
   title: string;
   version?: string;
@@ -97,6 +114,14 @@ export interface SessionDto {
   summary?: SessionSummaryDto;
   share?: SessionShareDto;
   revert?: SessionRevertDto;
+}
+
+/**
+ * API-02: GET /api/session 分页包裹响应体
+ */
+export interface SessionListPageDto {
+  data?: SessionDto[];
+  cursor?: SessionCursorDto;
 }
 
 /**
@@ -389,7 +414,7 @@ export interface RawSseFrame {
 }
 
 /**
- * SSE 事件属性并集线格式（覆盖 /event 与 /global/event 内层 properties）
+ * SSE 事件属性并集线格式（覆盖 data / properties / payload 内层属性）
  * 采用显式可选字段避免动态索引访问与运行时反射
  */
 export interface SseWirePropertiesDto {
@@ -400,13 +425,20 @@ export interface SseWirePropertiesDto {
 
   // message.updated / session.created / session.updated / session.deleted
   info?: Object;
+  role?: MessageRole;
+  location?: SessionLocationDto;
+  directory?: string;
 
   // message.part.delta
   field?: string;
   delta?: string;
 
-  // message.part.updated
+  // message.part.updated（兼容嵌套 part 与扁平 part 字段）
   part?: MessagePartDto;
+  text?: string;
+  tool?: Object | string;
+  callID?: string;
+  state?: ToolStateDto;
 
   // session.status
   status?: SessionStatusDto;
@@ -426,7 +458,7 @@ export interface SseWirePropertiesDto {
   pattern?: string;
   metadata?: Record<string, Object>;
   always?: string[];
-  tool?: PermissionToolRefDto;
+  toolRef?: PermissionToolRefDto;
   time?: PermissionTimeDto;
 
   // permission.replied
@@ -437,20 +469,24 @@ export interface SseWirePropertiesDto {
 }
 
 /**
- * SSE /event 直接事件包裹格式：{ type, properties }
+ * SSE 内层 payload 兼容结构：
+ * 既可能是嵌套事件 { id?, type, data?, properties? }，也可能是直接属性表
  */
-export interface SseDirectPayloadDto {
-  type?: string;
+export interface SseDirectPayloadDto extends SseWirePropertiesDto {
+  data?: SseWirePropertiesDto;
   properties?: SseWirePropertiesDto;
 }
 
 /**
  * SSE 顶层兼容包裹格式：
- * - /event: { type, properties }
- * - /global/event: { directory, payload: { type, properties } }
+ * - /api/event 实测格式: { id, type, data }
+ * - 旧版 /event 格式: { type, properties }
+ * - /api/global/event 格式: { directory, payload: { type, data | properties } }
  */
 export interface SseWireEnvelopeDto {
+  id?: string;
   type?: string;
+  data?: SseWirePropertiesDto;
   properties?: SseWirePropertiesDto;
   directory?: string;
   payload?: SseDirectPayloadDto;

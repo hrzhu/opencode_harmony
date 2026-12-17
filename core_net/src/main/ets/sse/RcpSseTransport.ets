@@ -1,17 +1,23 @@
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { SseFatalError } from 'core_model';
+import { HeaderDictionary, HttpHeaderUtils } from '../client/HttpHeaderUtils';
 import { LanAddressGuard, ParsedLanEndpoint } from '../guard/LanAddressGuard';
 
 const SSE_CONNECT_TIMEOUT_MS: number = 10000;
 const SSE_TRANSFER_TIMEOUT_MS: number = 0;
 const SSE_INACTIVITY_TIMEOUT_MS: number = 45000;
+const DEFAULT_SSE_ENDPOINT_PATH: string = '/event';
 
 /**
  * RcpSseTransport 启动参数
+ * 支持直接传入完整 url，或传入 baseUrl + apiPrefix（默认 '/api'）+ endpointPath（默认 '/event'）
  */
 export interface RcpSseTransportRequest {
-  url: string;
+  url?: string;
+  baseUrl?: string;
+  apiPrefix?: string;
+  endpointPath?: string;
   authorizationHeader?: string;
   directory?: string;
   lastEventId?: string;
@@ -27,6 +33,19 @@ export interface RcpSseTransportCallbacks {
   onChunk: (chunk: ArrayBuffer) => void;
   onDisconnected: (reason: string) => void;
   onFatalError: (error: SseFatalError) => void;
+}
+
+/**
+ * SSE 响应头与状态码校验结论
+ */
+export type SseResponseOutcome = 'connected' | 'fatal' | 'retryable';
+
+export interface SseHeaderVerdict {
+  outcome: SseResponseOutcome;
+  statusCode: number;
+  contentType: string;
+  isAuthError: boolean;
+  message: string;
 }
 
 /**
@@ -52,9 +71,10 @@ class SseChunkWriteStream implements rcp.WriteStream {
 /**
  * 基于 @kit.RemoteCommunicationKit WriteStream 的零缓冲 SSE 传输器（PRD 第 4.2.1 节）
  *
+ * - 默认路由前缀 apiPrefix = '/api'（即 /api/event），保留可配置能力
  * - 强制通过 request.destination = { kind: 'stream', stream: writeStream } 接收二进制流，杜绝 response.body OOM
- * - 超时策略：connectMs = 10000, transferMs = 0（不限制总时长）, inactivityMs = 45000（检测半开假死）
- * - HTTP 401 / 403 / 404 视为致命错误，立即终止连接并通知停止退避重试
+ * - 必须同时满足 HTTP 2xx 且响应头 Content-Type 包含 text/event-stream 才回调 CONNECTED
+ * - 若收到 text/html（如无前缀命中 Web SPA）或 HTTP 401/403/404，立即标记为致命错误并终止重连，防止毫秒级死循环
  */
 export class RcpSseTransport {
   private session: rcp.Session | undefined = undefined;
@@ -63,6 +83,86 @@ export class RcpSseTransport {
   private terminalHandled: boolean = false;
   private connectedNotified: boolean = false;
   private observedStatusCode: number = 0;
+  private observedContentType: string = '';
+  private eventStreamHeaderVerified: boolean = false;
+
+  /**
+   * 解析并校验目标 SSE 完整局域网 URL（默认拼接 /api/event）
+   */
+  public static resolveTargetUrl(params: RcpSseTransportRequest): ParsedLanEndpoint {
+    if (params.url !== undefined && params.url.trim().length > 0) {
+      return LanAddressGuard.assertSafeUrl(params.url.trim());
+    }
+    if (params.baseUrl !== undefined && params.baseUrl.trim().length > 0) {
+      const normalizedBase: string = LanAddressGuard.normalizeBaseUrl(params.baseUrl);
+      const prefix: string = HttpHeaderUtils.resolveApiPrefix(params.apiPrefix);
+      const rawPath: string = params.endpointPath !== undefined && params.endpointPath.trim().length > 0
+        ? params.endpointPath.trim()
+        : DEFAULT_SSE_ENDPOINT_PATH;
+      const cleanPath: string = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+      return LanAddressGuard.assertSafeUrl(`${normalizedBase}${prefix}${cleanPath}`);
+    }
+    throw new Error('RcpSseTransport: 必须提供 url 或 baseUrl');
+  }
+
+  /**
+   * 纯函数评估完整响应头与状态码（供传输层终态核验与单元测试复用）
+   */
+  public static evaluateResponseHeaders(
+    statusCode: number,
+    headers?: rcp.ResponseHeaders | HeaderDictionary
+  ): SseHeaderVerdict {
+    const contentType: string = HttpHeaderUtils.extractContentType(headers);
+
+    if (RcpSseTransport.isFatalStatusCode(statusCode)) {
+      return {
+        outcome: 'fatal',
+        statusCode: statusCode,
+        contentType: contentType,
+        isAuthError: statusCode === 401 || statusCode === 403,
+        message: RcpSseTransport.describeFatalStatus(statusCode)
+      };
+    }
+
+    if (statusCode >= 200 && statusCode < 300) {
+      if (HttpHeaderUtils.isEventStreamContentType(contentType)) {
+        return {
+          outcome: 'connected',
+          statusCode: statusCode,
+          contentType: contentType,
+          isAuthError: false,
+          message: 'OK'
+        };
+      }
+      const displayCt: string = contentType.length > 0 ? contentType : 'missing';
+      return {
+        outcome: 'fatal',
+        statusCode: statusCode,
+        contentType: contentType,
+        isAuthError: false,
+        message: `SSE 端点返回非事件流 Content-Type (${displayCt})，疑似命中 Web SPA 页面，已停止重连`
+      };
+    }
+
+    // 3xx 或 4xx（非 401/403/404）若返回 text/html 同样视为配置错误致命终止，5xx 保留退避重试
+    if (statusCode > 0 && statusCode < 500 && HttpHeaderUtils.isHtmlContentType(contentType)) {
+      return {
+        outcome: 'fatal',
+        statusCode: statusCode,
+        contentType: contentType,
+        isAuthError: false,
+        message: `SSE 端点返回 HTML 页面 (HTTP ${statusCode}, Content-Type: ${contentType})，已停止重连`
+      };
+    }
+
+    return {
+      outcome: 'retryable',
+      statusCode: statusCode,
+      contentType: contentType,
+      isAuthError: false,
+      message: `SSE HTTP 状态异常 (${statusCode})`
+    };
+  }
 
   /**
    * 发起单次 SSE 流式连接
@@ -73,9 +173,11 @@ export class RcpSseTransport {
     this.terminalHandled = false;
     this.connectedNotified = false;
     this.observedStatusCode = 0;
+    this.observedContentType = '';
+    this.eventStreamHeaderVerified = false;
 
     // 1. 私网强白名单校验（拦截一切公网地址）
-    const safeEndpoint: ParsedLanEndpoint = LanAddressGuard.assertSafeUrl(params.url);
+    const safeEndpoint: ParsedLanEndpoint = RcpSseTransport.resolveTargetUrl(params);
 
     // 2. 组装请求头（严禁打印 authorization，避免动态索引访问）
     const headers: rcp.RequestHeaders = RcpSseTransport.buildSseHeaders(params);
@@ -86,37 +188,98 @@ export class RcpSseTransport {
     const session: rcp.Session = rcp.createSession();
     this.session = session;
 
+    const failFatally = (statusCode: number, message: string, isAuthError: boolean): void => {
+      if (this.aborted || this.terminalHandled) {
+        return;
+      }
+      this.terminalHandled = true;
+      this.closeUnderlyingSession();
+      callbacks.onFatalError({
+        statusCode: statusCode,
+        message: message,
+        isAuthError: isAuthError
+      });
+    };
+
+    const failRetryably = (reason: string): void => {
+      if (this.aborted || this.terminalHandled) {
+        return;
+      }
+      this.terminalHandled = true;
+      this.closeUnderlyingSession();
+      callbacks.onDisconnected(reason);
+    };
+
+    const tryNotifyConnected = (): void => {
+      if (this.aborted || this.terminalHandled || this.connectedNotified) {
+        return;
+      }
+      if (
+        this.observedStatusCode >= 200 &&
+        this.observedStatusCode < 300 &&
+        this.eventStreamHeaderVerified
+      ) {
+        this.connectedNotified = true;
+        callbacks.onConnected(this.observedStatusCode);
+      }
+    };
+
     const handleStatusCode = (statusCode: number): void => {
       if (this.aborted || this.terminalHandled) {
         return;
       }
       this.observedStatusCode = statusCode;
 
-      if (statusCode >= 200 && statusCode < 300) {
-        if (!this.connectedNotified) {
-          this.connectedNotified = true;
-          callbacks.onConnected(statusCode);
-        }
-        return;
-      }
-
-      // 401 / 403 / 404 标记为致命错误，立刻终止并停止退避重试
       if (RcpSseTransport.isFatalStatusCode(statusCode)) {
-        this.terminalHandled = true;
-        this.closeUnderlyingSession();
-        const fatalError: SseFatalError = {
-          statusCode: statusCode,
-          message: RcpSseTransport.describeFatalStatus(statusCode),
-          isAuthError: statusCode === 401 || statusCode === 403
-        };
-        callbacks.onFatalError(fatalError);
+        failFatally(
+          statusCode,
+          RcpSseTransport.describeFatalStatus(statusCode),
+          statusCode === 401 || statusCode === 403
+        );
         return;
       }
 
-      // 其余非 2xx（如 500 / 502 / 503）作为可重试断连处理
-      this.terminalHandled = true;
-      this.closeUnderlyingSession();
-      callbacks.onDisconnected(`SSE HTTP 状态异常 (${statusCode})`);
+      if (statusCode >= 200 && statusCode < 300) {
+        if (this.observedContentType.length > 0 && !this.eventStreamHeaderVerified) {
+          failFatally(
+            statusCode,
+            `SSE 端点返回非事件流 Content-Type (${this.observedContentType})，已停止重连`,
+            false
+          );
+          return;
+        }
+        tryNotifyConnected();
+        return;
+      }
+
+      failRetryably(`SSE HTTP 状态异常 (${statusCode})`);
+    };
+
+    const handleHeaders = (respHeaders: rcp.ResponseHeaders): void => {
+      if (this.aborted || this.terminalHandled) {
+        return;
+      }
+      const ct: string = HttpHeaderUtils.extractContentType(respHeaders);
+      if (ct.length === 0) {
+        return;
+      }
+      this.observedContentType = ct;
+
+      if (HttpHeaderUtils.isEventStreamContentType(ct)) {
+        this.eventStreamHeaderVerified = true;
+        tryNotifyConnected();
+        return;
+      }
+
+      // 若状态码尚未到达或为 2xx/3xx/4xx，且明确返回了非 text/event-stream（尤其是 text/html），立即作为致命错误终止
+      if (this.observedStatusCode < 500) {
+        const effectiveStatus: number = this.observedStatusCode > 0 ? this.observedStatusCode : 200;
+        failFatally(
+          effectiveStatus,
+          `SSE 端点返回非事件流 Content-Type (${ct})，疑似命中 Web SPA 页面，已停止重连`,
+          false
+        );
+      }
     };
 
     const reqConfig: rcp.Configuration = {
@@ -132,6 +295,9 @@ export class RcpSseTransport {
         httpEventsHandler: {
           onStatusCodeReceive: (statusCode: number): void => {
             handleStatusCode(statusCode);
+          },
+          onHeaderReceive: (respHeaders: rcp.ResponseHeaders): void => {
+            handleHeaders(respHeaders);
           }
         }
       }
@@ -142,13 +308,21 @@ export class RcpSseTransport {
         if (this.aborted || this.terminalHandled) {
           return;
         }
-        // 若收到非 2xx 响应体，丢弃不送入 SSE 解析器
-        if (this.observedStatusCode !== 0 && (this.observedStatusCode < 200 || this.observedStatusCode >= 300)) {
+        // 收到首个响应体字节时 HTTP 头部必然已全部到达：若仍未确认 text/event-stream，立即致命拦截防死循环
+        if (!this.eventStreamHeaderVerified) {
+          const displayCt: string = this.observedContentType.length > 0 ? this.observedContentType : 'missing';
+          const code: number = this.observedStatusCode > 0 ? this.observedStatusCode : 200;
+          failFatally(
+            code,
+            `SSE 端点未返回 text/event-stream 响应头 (Content-Type: ${displayCt})，已终止重连`,
+            false
+          );
           return;
         }
+
         if (!this.connectedNotified) {
           this.connectedNotified = true;
-          callbacks.onConnected(200);
+          callbacks.onConnected(this.observedStatusCode > 0 ? this.observedStatusCode : 200);
         }
         callbacks.onChunk(chunk);
       },
@@ -185,30 +359,26 @@ export class RcpSseTransport {
         return;
       }
 
-      const finalStatus: number = response.statusCode;
-      if (RcpSseTransport.isFatalStatusCode(finalStatus)) {
-        this.terminalHandled = true;
-        this.closeUnderlyingSession();
-        callbacks.onFatalError({
-          statusCode: finalStatus,
-          message: RcpSseTransport.describeFatalStatus(finalStatus),
-          isAuthError: finalStatus === 401 || finalStatus === 403
-        });
-        return;
+      // 若在流建立前即结束（例如空体 HTML / 401 / 404），按最终响应头与状态码判定是否为致命错误
+      if (!this.eventStreamHeaderVerified) {
+        const verdict: SseHeaderVerdict = RcpSseTransport.evaluateResponseHeaders(
+          response.statusCode,
+          response.headers
+        );
+        if (verdict.outcome === 'fatal') {
+          failFatally(verdict.statusCode, verdict.message, verdict.isAuthError);
+          return;
+        }
       }
 
-      this.terminalHandled = true;
-      this.closeUnderlyingSession();
-      callbacks.onDisconnected(`SSE 连接已关闭 (HTTP ${finalStatus})`);
+      failRetryably(`SSE 连接已关闭 (HTTP ${response.statusCode})`);
     }).catch((err: BusinessError) => {
       if (this.aborted || this.terminalHandled) {
         this.closeUnderlyingSession();
         return;
       }
-      this.terminalHandled = true;
-      this.closeUnderlyingSession();
       const errMsg: string = err.message ?? `RCP 网络中断 (code=${err.code})`;
-      callbacks.onDisconnected(errMsg);
+      failRetryably(errMsg);
     });
   }
 
@@ -268,7 +438,7 @@ export class RcpSseTransport {
     if (statusCode === 401 || statusCode === 403) {
       return `服务端鉴权失败 (HTTP ${statusCode})，请重新配对或更新访问密码`;
     }
-    return `服务端未找到 SSE 事件端点 (HTTP ${statusCode})，请确认 OpenCode 服务版本`;
+    return `服务端未找到 SSE 事件端点 (HTTP ${statusCode})，请确认 OpenCode 服务版本与 /api 前缀`;
   }
 
   private closeUnderlyingSession(): void {

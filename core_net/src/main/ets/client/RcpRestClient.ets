@@ -2,6 +2,7 @@ import { rcp } from '@kit.RemoteCommunicationKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { LanAddressGuard, ParsedLanEndpoint } from '../guard/LanAddressGuard';
 import { IAuthHeaderProvider } from '../security/CredentialVault';
+import { HttpHeaderUtils } from './HttpHeaderUtils';
 
 const DEFAULT_REST_CONNECT_MS: number = 8000;
 const DEFAULT_REST_TRANSFER_MS: number = 20000;
@@ -16,6 +17,9 @@ export interface RcpRestClientOptions {
   authHeaderProvider?: IAuthHeaderProvider;
   customAuthHeaderResolver?: () => Promise<string | undefined>;
   directory?: string;
+  /**
+   * API 路由前缀，默认 '/api'（传 '' 可显式关闭前缀）
+   */
   apiPrefix?: string;
   connectTimeoutMs?: number;
   transferTimeoutMs?: number;
@@ -34,6 +38,7 @@ export interface RestCallOptions {
  */
 export interface RestRawResponse {
   statusCode: number;
+  contentType: string;
   bodyText: string;
   rttMs: number;
 }
@@ -75,7 +80,7 @@ export class OpenCodeHttpError extends Error {
  *
  * - 所有请求出口强制执行 LanAddressGuard.assertSafeUrl 私网白名单校验，关闭自动重定向防止公网逃逸
  * - 按需自动注入 Authorization 头与可选工作区头 x-opencode-directory
- * - 预留 apiPrefix（默认 ""）以兼容带 /api 前缀的服务端变体
+ * - 默认启用 apiPrefix = '/api'（避免无前缀请求命中 Web SPA text/html），同时保留可配置能力
  */
 export class RcpRestClient {
   private readonly baseUrl: string;
@@ -96,7 +101,7 @@ export class RcpRestClient {
     this.authHeaderProvider = options.authHeaderProvider;
     this.customAuthHeaderResolver = options.customAuthHeaderResolver;
     this.directory = RcpRestClient.normalizeOptionalDirectory(options.directory);
-    this.apiPrefix = RcpRestClient.normalizeApiPrefix(options.apiPrefix);
+    this.apiPrefix = HttpHeaderUtils.resolveApiPrefix(options.apiPrefix);
     this.defaultConnectMs = options.connectTimeoutMs ?? DEFAULT_REST_CONNECT_MS;
     this.defaultTransferMs = options.transferTimeoutMs ?? DEFAULT_REST_TRANSFER_MS;
   }
@@ -141,7 +146,7 @@ export class RcpRestClient {
   }
 
   /**
-   * 执行底层 HTTP 请求并返回原始状态码、UTF-8 文本与耗时（不抛 4xx/5xx，交由调用方或 JSON 包装方法判定）
+   * 执行底层 HTTP 请求并返回原始状态码、Content-Type、UTF-8 文本与耗时
    */
   public async requestRaw(
     method: rcp.HttpMethod,
@@ -190,9 +195,11 @@ export class RcpRestClient {
     try {
       const response: rcp.Response = await activeSession.fetch(request);
       const rttMs: number = Math.max(0, Date.now() - startAt);
+      const contentType: string = HttpHeaderUtils.extractContentType(response.headers);
       const text: string = response.toString() ?? '';
       return {
         statusCode: response.statusCode,
+        contentType: contentType,
         bodyText: text,
         rttMs: rttMs
       };
@@ -210,12 +217,12 @@ export class RcpRestClient {
   }
 
   /**
-   * 发送 GET 请求并反序列化 JSON 响应体
+   * 发送 GET 请求并反序列化 JSON 响应体（同时校验非 HTML 响应）
    */
   public async getJson<T>(path: string, callOptions?: RestCallOptions): Promise<T> {
     const raw: RestRawResponse = await this.requestRaw('GET', path, undefined, callOptions);
     this.assertSuccessStatus('GET', path, raw);
-    return this.parseJsonPayload<T>('GET', path, raw.bodyText);
+    return this.parseJsonPayload<T>('GET', path, raw);
   }
 
   /**
@@ -224,7 +231,7 @@ export class RcpRestClient {
   public async postJson<T>(path: string, body?: Object, callOptions?: RestCallOptions): Promise<T> {
     const raw: RestRawResponse = await this.requestRaw('POST', path, body, callOptions);
     this.assertSuccessStatus('POST', path, raw);
-    return this.parseJsonPayload<T>('POST', path, raw.bodyText);
+    return this.parseJsonPayload<T>('POST', path, raw);
   }
 
   /**
@@ -278,11 +285,20 @@ export class RcpRestClient {
     );
   }
 
-  private parseJsonPayload<T>(method: string, path: string, bodyText: string): T {
-    const trimmed: string = bodyText.trim();
+  private parseJsonPayload<T>(method: string, path: string, raw: RestRawResponse): T {
+    if (HttpHeaderUtils.isHtmlContentType(raw.contentType)) {
+      throw new OpenCodeHttpError(
+        raw.statusCode,
+        method,
+        path,
+        `服务端返回了 Web SPA HTML 页面而非 JSON (${method} ${path}, Content-Type=${raw.contentType})，请检查 /api 前缀`
+      );
+    }
+
+    const trimmed: string = raw.bodyText.trim();
     if (trimmed.length === 0) {
       throw new OpenCodeHttpError(
-        200,
+        raw.statusCode,
         method,
         path,
         `服务端返回了空的 JSON 响应体 (${method} ${path})`
@@ -295,7 +311,7 @@ export class RcpRestClient {
         ? trimmed.slice(0, MAX_ERROR_SNIPPET_LENGTH)
         : trimmed;
       throw new OpenCodeHttpError(
-        200,
+        raw.statusCode,
         method,
         path,
         `服务端 JSON 反序列化失败 (${method} ${path})`,
@@ -346,22 +362,5 @@ export class RcpRestClient {
     }
     const trimmed: string = directory.trim();
     return trimmed.length > 0 ? trimmed : undefined;
-  }
-
-  private static normalizeApiPrefix(prefix?: string): string {
-    if (prefix === undefined) {
-      return '';
-    }
-    let clean: string = prefix.trim();
-    if (clean.length === 0 || clean === '/') {
-      return '';
-    }
-    if (!clean.startsWith('/')) {
-      clean = `/${clean}`;
-    }
-    while (clean.endsWith('/')) {
-      clean = clean.slice(0, clean.length - 1);
-    }
-    return clean;
   }
 }
