@@ -1,2 +1,8 @@
 {
+  "@ohos.url": {
+    "source": "src/mock/Url.mock.ets"
+  },
+  "@ohos.util": {
+    "source": "src/mock/Util.mock.ets"
+  }
 }
