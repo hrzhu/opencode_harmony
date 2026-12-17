@@ -1,3 +1,36 @@
 {
-  "routerMap": []
+  "routerMap": [
+    {
+      "name": "ConnectPage",
+      "pageSourceFile": "src/main/ets/pages/ConnectPage.ets",
+      "buildFunction": "ConnectPageBuilder",
+      "data": {
+        "description": "LAN server pairing, mDNS discovery, manual input, and saved server profiles"
+      }
+    },
+    {
+      "name": "ChatPage",
+      "pageSourceFile": "src/main/ets/pages/ChatPage.ets",
+      "buildFunction": "ChatPageBuilder",
+      "data": {
+        "description": "Session conversation and permission approval dock (Phase 3)"
+      }
+    },
+    {
+      "name": "DiffPage",
+      "pageSourceFile": "src/main/ets/pages/DiffPage.ets",
+      "buildFunction": "DiffPageBuilder",
+      "data": {
+        "description": "Unified Diff code review viewer (Phase 4)"
+      }
+    },
+    {
+      "name": "SettingsPage",
+      "pageSourceFile": "src/main/ets/pages/SettingsPage.ets",
+      "buildFunction": "SettingsPageBuilder",
+      "data": {
+        "description": "Connection management, LAN troubleshooting guide, and local data privacy notice"
+      }
+    }
+  ]
 }
