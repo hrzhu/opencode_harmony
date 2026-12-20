@@ -3,6 +3,7 @@ import {
   AuthScheme,
   DEFAULT_API_PREFIX,
   DEFAULT_BASIC_AUTH_USERNAME,
+  ModelInfoDto,
   NormalizedSseEvent,
   PermissionDecision,
   PermissionRequestDto,
@@ -10,7 +11,9 @@ import {
   ServerCredential,
   ServerProfile,
   SessionDto,
+  SessionMessageEnvelopeDto,
   SessionMessagesResultDto,
+  SessionModelRefDto,
   SessionRunState,
   SessionStatusDto,
   SseConnectionState,
@@ -59,6 +62,12 @@ interface PairingExchangeResponseDto {
 
 interface PairingExchangeResult {
   candidates: ServerCredential[];
+}
+
+interface SelectedSessionModelState {
+  id: string;
+  providerID: string;
+  name: string;
 }
 
 /**
@@ -157,6 +166,17 @@ export class AppSessionHost {
   @Trace public activeStepAgent: string = '';
   @Trace public activeStepModel: string = '';
 
+  // 会话级 Model 列表、切换进行态与选中态（供 ChatPage 胶囊与 ModelPickerSheet 消费）
+  @Trace public availableModels: ModelInfoDto[] = [];
+  @Trace public loadingModels: boolean = false;
+  @Trace public modelsLoadError: string = '';
+  @Trace public switchingModel: boolean = false;
+  @Trace public switchingModelTargetKey: string = '';
+  @Trace public modelSwitchError: string = '';
+  @Trace public activeSessionModelId: string = '';
+  @Trace public activeSessionModelProviderId: string = '';
+  @Trace public activeSessionModelName: string = '';
+
   @Trace public connectionBannerMessage: string = '';
   @Trace public sessionListError: string = '';
 
@@ -192,6 +212,8 @@ export class AppSessionHost {
 
   private readonly externalEventSubscribers: Set<(event: NormalizedSseEvent) => void> =
     new Set<(event: NormalizedSseEvent) => void>();
+  private readonly sessionSelectedModels: Map<string, SelectedSessionModelState> =
+    new Map<string, SelectedSessionModelState>();
 
   private bootstrapTask: Promise<void> | undefined = undefined;
 
@@ -333,6 +355,8 @@ export class AppSessionHost {
     this.activeSessionError = '';
     this.activeStepAgent = '';
     this.activeStepModel = '';
+    this.resetActiveModelTransientState();
+    this.restoreInitialSessionModel(trimmedId);
     this.activeSessionTitle = title !== undefined ? title.trim() : this.resolveKnownSessionTitle(trimmedId);
     this.activeSessionDirectory = directory !== undefined ? directory.trim() : this.resolveKnownSessionDirectory(trimmedId);
 
@@ -341,6 +365,11 @@ export class AppSessionHost {
       this.activeSessionError = '当前未连接任何 OpenCode 局域网主机';
       return false;
     }
+
+    // 异步拉取当前工作区可用模型列表，不阻塞历史消息水合（受 sessionLoadEpoch 防串台保护）
+    this.loadAvailableModels().catch(() => {
+      // modelsLoadError 已由 loadAvailableModels 记录
+    });
 
     this.loadingMessages = true;
     try {
@@ -351,6 +380,9 @@ export class AppSessionHost {
       }
 
       this.markdownEngine.hydrateFromMessages(result.messages, true);
+      if (this.activeSessionModelId.length === 0) {
+        this.inferSessionModelFromMessages(trimmedId, result.messages);
+      }
       if (result.endedWithIdle) {
         this.setSessionRunState(trimmedId, 'idle');
       }
@@ -380,6 +412,129 @@ export class AppSessionHost {
     this.loadingMessages = false;
     this.stoppingSession = false;
     this.sendingPrompt = false;
+    this.resetActiveModelTransientState();
+    this.activeSessionModelId = '';
+    this.activeSessionModelProviderId = '';
+    this.activeSessionModelName = '';
+  }
+
+  /**
+   * 构造模型唯一选择键（providerID::id）
+   */
+  public static buildModelSelectionKey(providerId: string, modelId: string): string {
+    return `${providerId}::${modelId}`;
+  }
+
+  /**
+   * 获取当前会话模型胶囊展示文案（未获取到时兜底“选择模型”）
+   */
+  public resolveActiveModelDisplayLabel(): string {
+    if (this.activeSessionModelName.trim().length > 0) {
+      return this.activeSessionModelName.trim();
+    }
+    if (this.activeSessionModelId.trim().length > 0) {
+      return this.activeSessionModelId.trim();
+    }
+    return '选择模型';
+  }
+
+  /**
+   * 判断候选模型是否为当前活跃会话已选中模型
+   */
+  public isModelSelected(model: ModelInfoDto): boolean {
+    if (this.activeSessionModelId.length === 0) {
+      return false;
+    }
+    const idMatched: boolean =
+      model.id === this.activeSessionModelId || model.modelID === this.activeSessionModelId;
+    if (!idMatched) {
+      return false;
+    }
+    if (this.activeSessionModelProviderId.length > 0 && model.providerID.length > 0) {
+      return model.providerID === this.activeSessionModelProviderId;
+    }
+    return true;
+  }
+
+  /**
+   * 拉取当前活跃会话工作区的可用模型列表（GET /api/model?location[directory]=...）
+   * 严格校验 sessionLoadEpoch 与 hostConnectionEpoch 防止快切会话串台
+   */
+  public async loadAvailableModels(): Promise<ModelInfoDto[]> {
+    const client: LanOpenCodeClient | undefined = this.activeClient;
+    if (client === undefined) {
+      this.modelsLoadError = '当前未连接任何 OpenCode 局域网主机';
+      return [];
+    }
+
+    const epoch: number = this.sessionLoadEpoch;
+    const connEpoch: number = this.hostConnectionEpoch;
+    const workspaceDir: string | undefined =
+      this.activeSessionDirectory.trim().length > 0 ? this.activeSessionDirectory.trim() : undefined;
+
+    this.loadingModels = true;
+    this.modelsLoadError = '';
+    try {
+      const models: ModelInfoDto[] = await client.listModels(workspaceDir);
+      if (!this.isCurrentSessionLoadEpoch(epoch) || connEpoch !== this.hostConnectionEpoch) {
+        return [];
+      }
+      this.availableModels = models;
+      this.reconcileActiveModelAgainstCatalog(models);
+      return models;
+    } catch (err) {
+      if (this.isCurrentSessionLoadEpoch(epoch) && connEpoch === this.hostConnectionEpoch) {
+        this.modelsLoadError = err instanceof Error ? err.message : '拉取可用模型列表失败';
+      }
+      return [];
+    } finally {
+      if (this.isCurrentSessionLoadEpoch(epoch) && connEpoch === this.hostConnectionEpoch) {
+        this.loadingModels = false;
+      }
+    }
+  }
+
+  /**
+   * 切换当前活跃会话模型（POST /api/session/:id/model）
+   * 严守异步状态真实性：仅服务端确认成功后更新当前已选模型，失败保留原模型并在面板内展示错误
+   */
+  public async selectActiveSessionModel(model: ModelInfoDto): Promise<boolean> {
+    const client: LanOpenCodeClient | undefined = this.activeClient;
+    const sessionId: string = this.activeSessionId;
+    if (client === undefined || sessionId.length === 0) {
+      this.modelSwitchError = '当前未连接会话，无法切换模型';
+      return false;
+    }
+    if (this.switchingModel) {
+      return false;
+    }
+    if (this.isModelSelected(model)) {
+      this.modelSwitchError = '';
+      return true;
+    }
+
+    const epoch: number = this.sessionLoadEpoch;
+    const connEpoch: number = this.hostConnectionEpoch;
+    this.switchingModel = true;
+    this.switchingModelTargetKey = AppSessionHost.buildModelSelectionKey(model.providerID, model.id);
+    this.modelSwitchError = '';
+
+    try {
+      await client.selectSessionModel(sessionId, model.id, model.providerID);
+      if (this.isCurrentSessionLoadEpoch(epoch) && connEpoch === this.hostConnectionEpoch) {
+        this.applySelectedModelForSession(sessionId, model.id, model.providerID, model.name);
+        return true;
+      }
+      return false;
+    } catch (err) {
+      if (this.isCurrentSessionLoadEpoch(epoch) && connEpoch === this.hostConnectionEpoch) {
+        this.modelSwitchError = err instanceof Error ? err.message : '切换模型失败，请稍后重试';
+      }
+      return false;
+    } finally {
+      this.switchingModel = false;
+      this.switchingModelTargetKey = '';
+    }
   }
 
   /**
@@ -824,6 +979,11 @@ export class AppSessionHost {
     this.stoppingSession = false;
     this.activeStepAgent = '';
     this.activeStepModel = '';
+    this.sessionSelectedModels.clear();
+    this.resetActiveModelTransientState();
+    this.activeSessionModelId = '';
+    this.activeSessionModelProviderId = '';
+    this.activeSessionModelName = '';
     this.pendingPermissions = [];
     this.pendingPermissionCount = 0;
     this.sessionListError = '';
@@ -1003,6 +1163,11 @@ export class AppSessionHost {
     this.permissionQueue.clear();
     this.sessions = [];
     this.sessionRunStates = {};
+    this.sessionSelectedModels.clear();
+    this.resetActiveModelTransientState();
+    this.activeSessionModelId = '';
+    this.activeSessionModelProviderId = '';
+    this.activeSessionModelName = '';
     this.pendingPermissions = [];
     this.pendingPermissionCount = 0;
     this.sessionListError = '';
@@ -1217,6 +1382,9 @@ export class AppSessionHost {
       if (event.session.time?.busy !== undefined || event.session.time?.idle !== undefined) {
         this.setSessionRunState(event.session.id, derivedState);
       }
+      if (event.session.model !== undefined) {
+        this.applySessionModelRef(event.session.id, event.session.model);
+      }
     } else if (event.kind === 'session.deleted' && event.sessionId !== undefined) {
       const targetId: string = event.sessionId;
       const filtered: SessionDto[] = [];
@@ -1245,6 +1413,30 @@ export class AppSessionHost {
       ) {
         this.markdownEngine.reconcileInboxUserMessage(event.inboxId, event.inboxText);
       }
+    } else if (event.kind === 'session.model.selected') {
+      const targetSid: string =
+        (event.sessionId !== undefined && event.sessionId.length > 0)
+          ? event.sessionId
+          : this.activeSessionId;
+      const incomingId: string = event.modelId ?? event.model ?? '';
+      const incomingProvider: string = event.providerId ?? '';
+      const incomingName: string = event.modelName ?? '';
+      if (targetSid.length > 0 && (incomingId.length > 0 || incomingName.length > 0)) {
+        const matched: ModelInfoDto | undefined =
+          targetSid === this.activeSessionId
+            ? this.findModelInCatalog(incomingId, incomingProvider)
+            : undefined;
+        const resolvedId: string = matched !== undefined ? matched.id : incomingId;
+        const resolvedProvider: string = matched !== undefined ? matched.providerID : incomingProvider;
+        const resolvedName: string =
+          incomingName.length > 0
+            ? incomingName
+            : (matched !== undefined ? matched.name : resolvedId);
+        this.applySelectedModelForSession(targetSid, resolvedId, resolvedProvider, resolvedName);
+        if (targetSid === this.activeSessionId) {
+          this.modelSwitchError = '';
+        }
+      }
     } else if (event.kind === 'session.step.started') {
       if (this.isEventForActiveSession(event.sessionId)) {
         if (event.agent !== undefined) {
@@ -1252,6 +1444,24 @@ export class AppSessionHost {
         }
         if (event.model !== undefined) {
           this.activeStepModel = event.model;
+        }
+        if (
+          this.activeSessionModelId.length === 0 &&
+          event.modelId !== undefined &&
+          event.modelId.length > 0 &&
+          this.activeSessionId.length > 0
+        ) {
+          const matched: ModelInfoDto | undefined = this.findModelInCatalog(
+            event.modelId,
+            event.providerId ?? ''
+          );
+          const resolvedId: string = matched !== undefined ? matched.id : event.modelId;
+          const resolvedProvider: string = matched !== undefined ? matched.providerID : (event.providerId ?? '');
+          const resolvedName: string =
+            (event.modelName !== undefined && event.modelName.length > 0)
+              ? event.modelName
+              : (matched !== undefined ? matched.name : resolvedId);
+          this.applySelectedModelForSession(this.activeSessionId, resolvedId, resolvedProvider, resolvedName);
         }
       }
     } else if (event.kind === 'session.step.ended') {
@@ -1358,6 +1568,132 @@ export class AppSessionHost {
   private generateClientMessageId(): string {
     this.optimisticMessageSeq++;
     return `msg_${Date.now()}_${this.optimisticMessageSeq}`;
+  }
+
+  private resetActiveModelTransientState(): void {
+    this.availableModels = [];
+    this.loadingModels = false;
+    this.modelsLoadError = '';
+    this.switchingModel = false;
+    this.switchingModelTargetKey = '';
+    this.modelSwitchError = '';
+  }
+
+  private restoreInitialSessionModel(sessionId: string): void {
+    const cached: SelectedSessionModelState | undefined = this.sessionSelectedModels.get(sessionId);
+    if (cached !== undefined) {
+      this.activeSessionModelId = cached.id;
+      this.activeSessionModelProviderId = cached.providerID;
+      this.activeSessionModelName = cached.name;
+      return;
+    }
+
+    for (let i: number = 0; i < this.sessions.length; i++) {
+      const s: SessionDto = this.sessions[i];
+      if (s.id === sessionId && s.model !== undefined) {
+        this.applySessionModelRef(sessionId, s.model);
+        return;
+      }
+    }
+
+    this.activeSessionModelId = '';
+    this.activeSessionModelProviderId = '';
+    this.activeSessionModelName = '';
+  }
+
+  private applySessionModelRef(sessionId: string, modelRef: SessionModelRefDto): void {
+    const refId: string = (modelRef.id ?? modelRef.modelID ?? '').trim();
+    const refProvider: string = (modelRef.providerID ?? '').trim();
+    const refName: string = (modelRef.name ?? '').trim();
+    if (refId.length === 0 && refName.length === 0) {
+      return;
+    }
+    const matched: ModelInfoDto | undefined =
+      sessionId === this.activeSessionId ? this.findModelInCatalog(refId, refProvider) : undefined;
+    const resolvedId: string = matched !== undefined ? matched.id : refId;
+    const resolvedProvider: string = matched !== undefined ? matched.providerID : refProvider;
+    const resolvedName: string =
+      refName.length > 0 ? refName : (matched !== undefined ? matched.name : resolvedId);
+    this.applySelectedModelForSession(sessionId, resolvedId, resolvedProvider, resolvedName);
+  }
+
+  private inferSessionModelFromMessages(sessionId: string, messages: SessionMessageEnvelopeDto[]): void {
+    for (let i: number = messages.length - 1; i >= 0; i--) {
+      const info = messages[i].info;
+      const mid: string = typeof info.modelID === 'string' ? info.modelID.trim() : '';
+      const pid: string = typeof info.providerID === 'string' ? info.providerID.trim() : '';
+      if (mid.length > 0) {
+        const matched: ModelInfoDto | undefined = this.findModelInCatalog(mid, pid);
+        const resolvedId: string = matched !== undefined ? matched.id : mid;
+        const resolvedProvider: string = matched !== undefined ? matched.providerID : pid;
+        const resolvedName: string = matched !== undefined ? matched.name : resolvedId;
+        this.applySelectedModelForSession(sessionId, resolvedId, resolvedProvider, resolvedName);
+        return;
+      }
+    }
+  }
+
+  private applySelectedModelForSession(
+    sessionId: string,
+    modelId: string,
+    providerId: string,
+    modelName: string
+  ): void {
+    const cleanId: string = modelId.trim();
+    const cleanProvider: string = providerId.trim();
+    const cleanName: string = modelName.trim().length > 0 ? modelName.trim() : cleanId;
+    const state: SelectedSessionModelState = {
+      id: cleanId,
+      providerID: cleanProvider,
+      name: cleanName
+    };
+    this.sessionSelectedModels.set(sessionId, state);
+    if (sessionId === this.activeSessionId) {
+      this.activeSessionModelId = cleanId;
+      this.activeSessionModelProviderId = cleanProvider;
+      this.activeSessionModelName = cleanName;
+    }
+  }
+
+  private findModelInCatalog(modelId: string, providerId: string): ModelInfoDto | undefined {
+    const cleanId: string = modelId.trim();
+    const cleanProvider: string = providerId.trim();
+    if (cleanId.length === 0) {
+      return undefined;
+    }
+    if (cleanProvider.length > 0) {
+      for (let i: number = 0; i < this.availableModels.length; i++) {
+        const m: ModelInfoDto = this.availableModels[i];
+        if (m.providerID === cleanProvider && (m.id === cleanId || m.modelID === cleanId)) {
+          return m;
+        }
+      }
+    }
+    for (let i: number = 0; i < this.availableModels.length; i++) {
+      const m: ModelInfoDto = this.availableModels[i];
+      if (m.id === cleanId || m.modelID === cleanId) {
+        return m;
+      }
+    }
+    return undefined;
+  }
+
+  private reconcileActiveModelAgainstCatalog(models: ModelInfoDto[]): void {
+    if (this.activeSessionId.length === 0 || this.activeSessionModelId.length === 0 || models.length === 0) {
+      return;
+    }
+    const matched: ModelInfoDto | undefined = this.findModelInCatalog(
+      this.activeSessionModelId,
+      this.activeSessionModelProviderId
+    );
+    if (matched !== undefined) {
+      this.applySelectedModelForSession(
+        this.activeSessionId,
+        matched.id,
+        matched.providerID,
+        matched.name
+      );
+    }
   }
 
   private resolveKnownSessionTitle(sessionId: string): string {

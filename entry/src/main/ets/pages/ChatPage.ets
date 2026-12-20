@@ -1,4 +1,5 @@
 import {
+  ModelInfoDto,
   PermissionDecision,
   SessionDto,
   SessionRunState,
@@ -6,6 +7,7 @@ import {
 } from 'core_model';
 import { appSessionHost } from '../app/AppSessionHost';
 import { PermissionApprovalDock } from '../feature_chat/permission/PermissionApprovalDock';
+import { ModelPickerSheet } from '../feature_chat/ui/ModelPickerSheet';
 import { TranscriptListView } from '../feature_chat/ui/TranscriptListView';
 import { appNavigator } from '../navigation/AppNavigator';
 import { ChatRouteParam } from '../navigation/RouteNames';
@@ -41,11 +43,13 @@ export struct ChatPage {
   @Local sessionTitle: string = '会话详情';
   @Local sessionDirectory: string = '';
   @Local draftInput: string = '';
+  @Local showModelPicker: boolean = false;
 
   private navStack: NavPathStack = new NavPathStack();
   private hasLoadedInitialSession: boolean = false;
 
   aboutToDisappear(): void {
+    this.showModelPicker = false;
     appSessionHost.leaveActiveSession();
   }
 
@@ -225,6 +229,51 @@ export struct ChatPage {
       return;
     }
     this.loadTargetSession(targetSessionId);
+  }
+
+  private handleOpenModelPicker(): void {
+    if (!appSessionHost.hasActiveConnection() || this.sessionId.length === 0) {
+      return;
+    }
+    appSessionHost.modelSwitchError = '';
+    this.showModelPicker = true;
+    if (appSessionHost.availableModels.length === 0 && !appSessionHost.loadingModels) {
+      appSessionHost.loadAvailableModels();
+    }
+  }
+
+  private async handleSelectSessionModel(model: ModelInfoDto): Promise<void> {
+    const ok: boolean = await appSessionHost.selectActiveSessionModel(model);
+    if (ok) {
+      this.showModelPicker = false;
+    }
+  }
+
+  @Builder
+  private buildModelPickerSheet(): void {
+    ModelPickerSheet({
+      models: appSessionHost.availableModels,
+      selectedModelId: appSessionHost.activeSessionModelId,
+      selectedProviderId: appSessionHost.activeSessionModelProviderId,
+      selectedModelName: appSessionHost.activeSessionModelName,
+      loading: appSessionHost.loadingModels,
+      switching: appSessionHost.switchingModel,
+      switchingTargetKey: appSessionHost.switchingModelTargetKey,
+      loadError: appSessionHost.modelsLoadError,
+      switchError: appSessionHost.modelSwitchError,
+      onSelectModel: (model: ModelInfoDto): void => {
+        this.handleSelectSessionModel(model);
+      },
+      onRefresh: (): void => {
+        appSessionHost.loadAvailableModels();
+      },
+      onClose: (): void => {
+        this.showModelPicker = false;
+      },
+      onDismissSwitchError: (): void => {
+        appSessionHost.modelSwitchError = '';
+      }
+    })
   }
 
   @Builder
@@ -438,6 +487,55 @@ export struct ChatPage {
           .clip(true)
         }
 
+        // 紧凑型会话模型切换胶囊（位于输入栏正上方，点击打开底部半模态模型选择面板）
+        Row() {
+          Button({ type: ButtonType.Capsule, stateEffect: true }) {
+            Row({ space: 6 }) {
+              if (appSessionHost.switchingModel) {
+                LoadingProgress()
+                  .width(13)
+                  .height(13)
+                  .color($r('sys.color.brand'))
+              } else {
+                SymbolGlyph($r('sys.symbol.ai_edit'))
+                  .fontSize(14)
+                  .fontColor([$r('sys.color.brand')])
+              }
+
+              Text(
+                appSessionHost.switchingModel
+                  ? '切换模型中...'
+                  : appSessionHost.resolveActiveModelDisplayLabel()
+              )
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_primary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 220 })
+
+              SymbolGlyph($r('sys.symbol.chevron_down'))
+                .fontSize(12)
+                .fontColor([$r('sys.color.font_secondary')])
+            }
+            .padding({ left: 12, right: 10, top: 6, bottom: 6 })
+            .alignItems(VerticalAlign.Center)
+          }
+          .constraintSize({ minHeight: 40 })
+          .backgroundColor($r('sys.color.comp_background_list_card'))
+          .borderWidth(1)
+          .borderColor($r('sys.color.comp_divider'))
+          .enabled(appSessionHost.hasActiveConnection() && this.sessionId.length > 0)
+          .accessibilityText(
+            `当前会话模型：${appSessionHost.resolveActiveModelDisplayLabel()}，点击打开模型选择面板`
+          )
+          .onClick(() => {
+            this.handleOpenModelPicker();
+          })
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.Start)
+
         Row({ space: 6 }) {
           TextArea({
             placeholder: appSessionHost.hasActiveConnection()
@@ -586,6 +684,16 @@ export struct ChatPage {
       .width('100%')
       .height('100%')
       .backgroundColor($r('sys.color.background_secondary'))
+      .bindSheet(this.showModelPicker!!, this.buildModelPickerSheet(), {
+        detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+        preferType: SheetType.BOTTOM,
+        dragBar: true,
+        showClose: false,
+        backgroundColor: $r('sys.color.background_secondary'),
+        onDisappear: (): void => {
+          this.showModelPicker = false;
+        }
+      })
     }
     .title(this.resolveDisplayTitle())
     .menus(this.buildTopToolbar())
