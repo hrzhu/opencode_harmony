@@ -81,5 +81,6 @@ export {
 } from './src/main/ets/client/LanOpenCodeClient';
 
 export type {
-  LanOpenCodeClientOptions
+  LanOpenCodeClientOptions,
+  RestRequestOverride
 } from './src/main/ets/client/LanOpenCodeClient';

@@ -1,11 +1,18 @@
 import { common } from '@kit.AbilityKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   CreateSessionRequestDto,
   FileDiffDto,
+  FormFieldDto,
+  FormFieldOptionDto,
+  FormReplyRequestDto,
+  FormRequestDto,
   HealthCheckResult,
   IOpenCodeClient,
+  MessageErrorDto,
   MessageInfoDto,
   MessagePartDto,
+  MessageRole,
   NormalizedSseEvent,
   OpenCodeEventListener,
   PermissionDecision,
@@ -15,26 +22,44 @@ import {
   PromptAsyncOptionsDto,
   PromptAsyncRequestDto,
   PromptTextPartInputDto,
+  PromptV2RequestDto,
+  RawAssistantContentItemDto,
+  RawFormFieldDto,
+  RawFormRequestDto,
   RawPermissionRequestDto,
   RawSessionMessageItemDto,
   RawSseFrame,
+  SessionCursorDto,
   SessionDto,
+  SessionInterruptRequestDto,
   SessionListPageDto,
   SessionMessageEnvelopeDto,
+  SessionMessageListPageDto,
+  SessionMessagesResultDto,
   SessionRunState,
   SessionStatusDto,
   SessionTimeDto,
   SseConnectionState,
   SseDirectPayloadDto,
   SseFatalError,
+  SseStepModelDto,
   SseWireEnvelopeDto,
-  SseWirePropertiesDto
+  SseWirePropertiesDto,
+  ToolFileSummaryDto,
+  ToolLifecyclePhase,
+  ToolMetadataDto,
+  ToolOutputContentDto,
+  ToolRunStatus,
+  ToolStateDto
 } from 'core_model';
 import { LanGuardError } from '../guard/LanAddressGuard';
 import { IAuthHeaderProvider } from '../security/CredentialVault';
 import { SseConnectionManager } from '../sse/SseConnectionManager';
 import { HttpHeaderUtils } from './HttpHeaderUtils';
 import { OpenCodeHttpError, RcpRestClient, RestRawResponse } from './RcpRestClient';
+
+const LOG_DOMAIN: number = 0x0001;
+const LOG_TAG: string = 'LanOpenCodeClient';
 
 interface CreatedSessionWrapperDto {
   data?: SessionDto;
@@ -46,7 +71,66 @@ interface SessionWithAltIdDto {
   sessionID?: string;
 }
 
+interface RawOptionObjectDto {
+  label?: string;
+  title?: string;
+  value?: string;
+  id?: string;
+  description?: string;
+}
+
+interface IndexedRawMessageItem {
+  item: RawSessionMessageItemDto;
+  createdAt: number;
+  orderIndex: number;
+}
+
+interface ToolCallTrackContext {
+  sessionId: string;
+  messageId: string;
+  toolName: string;
+}
+
 const MAX_TRACKED_PART_WATERMARKS: number = 2048;
+const MAX_TRACKED_TOOL_CONTEXTS: number = 512;
+const MAX_TRACKED_ORDINALS: number = 512;
+
+const SILENT_EXACT_SSE_EVENTS: string[] = [
+  'project.updated',
+  'shell.created',
+  'shell.exited',
+  'experimental.job.updated',
+  'session.usage.updated',
+  'session.viewed',
+  'session.model.selected',
+  'session.instructions.updated',
+  'session.inbox.delivered',
+  'session.step.first-token',
+  'session.step.streamed',
+  'session.tool.input.ended'
+];
+
+const SILENT_PREFIX_SSE_EVENTS: string[] = [
+  'agent',
+  'skill',
+  'model',
+  'provider',
+  'command',
+  'artifact',
+  'plugin',
+  'websearch',
+  'reference',
+  'models-dev'
+];
+
+/**
+ * 可选底层 REST 请求覆盖回调（主要用于 Hypium 单元测试模拟服务端响应与 404 回退）
+ */
+export type RestRequestOverride = (
+  method: string,
+  path: string,
+  jsonBody?: Object
+) => Promise<RestRawResponse>;
 
 /**
  * LanOpenCodeClient 构造配置项
@@ -65,29 +149,52 @@ export interface LanOpenCodeClientOptions {
   restConnectTimeoutMs?: number;
   restTransferTimeoutMs?: number;
   backgroundGraceMs?: number;
+  /**
+   * 仅用于测试注入的 REST 传输桩（生产环境不传入，默认直连 RcpRestClient）
+   */
+  restRequestOverride?: RestRequestOverride;
 }
 
 /**
- * OpenCode 局域网客户端完整实现（PRD 第 4.1 & 4.2 节）
+ * OpenCode 局域网客户端完整实现（PRD 第 4.1 & 4.2 节 + OpenCode v2 实测协议完整对齐）
  *
  * - 默认启用 apiPrefix = '/api'，对接 /api/session、/api/event 等全部核心端点
- * - listSessions() 兼容分页包裹结构 { data, cursor } 与数组结构，会话目录兼容 location.directory ?? directory
- * - SSE 事件归一化同时兼容 { id, type, data }、{ type, properties } 与 { directory, payload } 三种载荷结构
- * - 文本增量同时支持 message.part.delta 主通道与 message.part.updated 长度差分兜底通道
+ * - 历史消息 GET /api/session/:id/message 兼容分页包裹 { data, cursor } 与倒序重排，支持 v2 扁平 user/assistant/idle 与旧版 { info, parts }
+ * - 发送消息优先 POST /api/session/:id/prompt（404 回退 /prompt_async）；中断优先 POST /api/session/:id/interrupt?resume=true（404 回退 /abort）
+ * - 支持 v2 交互表单回复 POST /api/session/:sessionID/form/:formID/reply 与旧版权限回复兼容
+ * - 对 v2 废弃接口 GET /api/session/status (400) 与 GET /api/permission (404) 优雅静默降级
+ * - SSE 完整归一化 v2 全量事件，使用独立键 `${assistantMessageID}:reasoning|text:${ordinal}` 严防 reasoning.ended 晚到串块
  */
 export class LanOpenCodeClient implements IOpenCodeClient {
   private readonly restClient: RcpRestClient;
   private readonly sseEndpointPath: '/event' | '/global/event';
   private readonly sseManager: SseConnectionManager;
+  private readonly restRequestOverride?: RestRequestOverride;
 
   private activeListener: OpenCodeEventListener | undefined = undefined;
+  private clientMessageSeq: number = 0;
+
   /**
    * 记录每个 `${messageID}:${partID}:${field}` 已投递至上层的文本累计字符长度，
-   * 用于 message.part.delta 与 message.part.updated 双通道协同去重与差分补齐。
+   * 用于旧版 message.part.delta 与 message.part.updated 双通道协同去重与差分补齐。
    */
   private readonly partTextLengths: Map<string, number> = new Map<string, number>();
 
+  /**
+   * v2 思考与正文独立序号跟踪表（当服务端未显式提供 ordinal 时按通道独立分配，严防 reasoning.ended 晚到覆盖正文）
+   */
+  private readonly activeReasoningOrdinals: Map<string, number> = new Map<string, number>();
+  private readonly nextReasoningOrdinals: Map<string, number> = new Map<string, number>();
+  private readonly activeTextOrdinals: Map<string, number> = new Map<string, number>();
+  private readonly nextTextOrdinals: Map<string, number> = new Map<string, number>();
+
+  /**
+   * v2 工具调用上下文缓存（由 tool.input.started 建立，供后续 called/progress/success/error 回填 sessionId/messageId/toolName）
+   */
+  private readonly toolCallContexts: Map<string, ToolCallTrackContext> = new Map<string, ToolCallTrackContext>();
+
   constructor(options: LanOpenCodeClientOptions) {
+    this.restRequestOverride = options.restRequestOverride;
     this.restClient = new RcpRestClient({
       baseUrl: options.baseUrl,
       serverId: options.serverId,
@@ -158,13 +265,11 @@ export class LanOpenCodeClient implements IOpenCodeClient {
 
   /**
    * API-01: GET /api/session 连通性与鉴权探测
-   * - 200 且 Content-Type 包含 application/json 视为在线且鉴权通过（防 Web SPA text/html 误判）
-   * - 401 / 403 视为在线但需鉴权
    */
   public async checkHealth(): Promise<HealthCheckResult> {
     const startAt: number = Date.now();
     try {
-      const raw: RestRawResponse = await this.restClient.requestRaw('GET', '/session');
+      const raw: RestRawResponse = await this.executeRawRequest('GET', '/session');
       if (raw.statusCode === 200) {
         if (!HttpHeaderUtils.isJsonContentType(raw.contentType)) {
           return {
@@ -225,7 +330,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
    * 兼容分页包裹结构 { data: [...], cursor } 与直接数组结构，按 time.updated 倒序返回
    */
   public async listSessions(): Promise<SessionDto[]> {
-    const rawPayload: Object = await this.restClient.getJson<Object>('/session');
+    const rawPayload: Object = await this.executeGetJson<Object>('/session');
     return LanOpenCodeClient.normalizeSessionCollection(rawPayload);
   }
 
@@ -235,6 +340,23 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   public static parseSessionListJson(jsonText: string): SessionDto[] {
     const parsed: Object = JSON.parse(jsonText) as Object;
     return LanOpenCodeClient.normalizeSessionCollection(parsed);
+  }
+
+  /**
+   * 根据 OpenCode v2 SessionDto 的 time.busy / time.idle 推导会话运行态
+   */
+  public static deriveSessionRunState(session: SessionDto): SessionRunState {
+    if (session.time === undefined) {
+      return 'idle';
+    }
+    const busyTs: number | undefined = session.time.busy;
+    const idleTs: number | undefined = session.time.idle;
+    if (busyTs !== undefined && busyTs > 0) {
+      if (idleTs === undefined || idleTs <= 0 || busyTs > idleTs) {
+        return 'busy';
+      }
+    }
+    return 'idle';
   }
 
   /**
@@ -266,16 +388,15 @@ export class LanOpenCodeClient implements IOpenCodeClient {
 
   /**
    * API-03: POST /api/session 创建新会话
-   * 兼容服务端直接返回 SessionDto 或包裹在 { data: SessionDto } / { session: SessionDto } / { info: SessionDto } 中
    */
   public async createSession(request?: CreateSessionRequestDto): Promise<SessionDto> {
     const body: CreateSessionRequestDto = request ?? {};
-    const rawPayload: Object = await this.restClient.postJson<Object>('/session', body);
+    const rawPayload: Object = await this.executePostJson<Object>('/session', body);
     return LanOpenCodeClient.unwrapCreatedSession(rawPayload);
   }
 
   /**
-   * 纯函数解包 POST /api/session 响应（兼容裸 SessionDto、{ data: ... }、{ session: ... }、{ info: ... }）
+   * 纯函数解包 POST /api/session 响应（兼容裸 SessionDto、{ data }、{ session }、{ info }）
    */
   public static unwrapCreatedSession(rawPayload: Object): SessionDto {
     const wrapped: CreatedSessionWrapperDto = rawPayload as CreatedSessionWrapperDto;
@@ -301,83 +422,248 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   }
 
   /**
-   * API-04: GET /api/session/status 批量获取各会话 idle / busy / retry 运行态
+   * API-04: GET /api/session/status 批量获取各会话运行态
+   * OpenCode v2 已废弃该端点（返回 400/404），遇到 400/404 静默返回空映射不报错。
    */
   public async getSessionStatuses(): Promise<Record<string, SessionStatusDto>> {
-    return await this.restClient.getJson<Record<string, SessionStatusDto>>('/session/status');
+    try {
+      return await this.executeGetJson<Record<string, SessionStatusDto>>('/session/status');
+    } catch (err) {
+      if (err instanceof OpenCodeHttpError && (err.statusCode === 400 || err.statusCode === 404)) {
+        const empty: Record<string, SessionStatusDto> = {};
+        return empty;
+      }
+      if (err instanceof Error) {
+        throw err;
+      }
+      throw new Error('获取会话运行态失败');
+    }
   }
 
   /**
-   * API-05: GET /api/session/:id/message 拉取会话完整历史消息与 Parts 快照，并同步流式差分水位
+   * API-05: GET /api/session/:id/message 拉取会话历史消息（兼容 v2 分页倒序包裹与扁平结构）
    */
   public async getSessionMessages(sessionId: string): Promise<SessionMessageEnvelopeDto[]> {
-    const encodedId: string = encodeURIComponent(sessionId);
-    const rawItems: RawSessionMessageItemDto[] =
-      await this.restClient.getJson<RawSessionMessageItemDto[]>(`/session/${encodedId}/message`);
-
-    const normalizedList: SessionMessageEnvelopeDto[] = [];
-    for (let i: number = 0; i < rawItems.length; i++) {
-      const item: RawSessionMessageItemDto = rawItems[i];
-      const normalized: SessionMessageEnvelopeDto | undefined = LanOpenCodeClient.normalizeMessageItem(
-        item,
-        sessionId
-      );
-      if (normalized !== undefined) {
-        normalizedList.push(normalized);
-        this.seedPartWatermarksFromMessage(normalized);
-      }
-    }
-    return normalizedList;
+    const result: SessionMessagesResultDto = await this.getSessionMessagesWithMeta(sessionId);
+    return result.messages;
   }
 
   /**
-   * API-06: POST /api/session/:id/prompt_async 异步发送指令（返回 204，杜绝长同步超时）
+   * API-05 扩展：拉取会话历史消息及回合结束 idle 元信息，并同步流式差分水位
+   */
+  public async getSessionMessagesWithMeta(sessionId: string): Promise<SessionMessagesResultDto> {
+    const encodedId: string = encodeURIComponent(sessionId);
+    const rawPayload: Object = await this.executeGetJson<Object>(`/session/${encodedId}/message`);
+    const parsed: SessionMessagesResultDto = LanOpenCodeClient.normalizeSessionMessagesPayload(
+      rawPayload,
+      sessionId
+    );
+    for (let i: number = 0; i < parsed.messages.length; i++) {
+      this.seedPartWatermarksFromMessage(parsed.messages[i]);
+    }
+    return parsed;
+  }
+
+  /**
+   * 纯函数解析 GET /api/session/:id/message JSON 文本（供单元测试与上层复用）
+   */
+  public static parseSessionMessagesJson(jsonText: string, sessionId: string): SessionMessagesResultDto {
+    const parsed: Object = JSON.parse(jsonText) as Object;
+    return LanOpenCodeClient.normalizeSessionMessagesPayload(parsed, sessionId);
+  }
+
+  /**
+   * 纯函数归一化 GET /api/session/:id/message 响应：
+   * - 兼容数组与 { data, cursor } 分页包裹
+   * - 将服务端倒序（desc）重排为按 time.created 升序（asc）
+   * - 兼容 v2 扁平 user/assistant/idle 结构与旧版 { info, parts } 结构
+   * - 过滤空/空白 reasoning（如加密摘要）
+   * - 提取 tool 的 state.content[] 文本拼接、exit、truncated 与 files 摘要
+   */
+  public static normalizeSessionMessagesPayload(
+    rawPayload: Object,
+    fallbackSessionId: string
+  ): SessionMessagesResultDto {
+    let rawItems: RawSessionMessageItemDto[] = [];
+    let cursor: SessionCursorDto | undefined = undefined;
+    let isPaginatedWrapper: boolean = false;
+
+    if (Array.isArray(rawPayload)) {
+      rawItems = rawPayload as RawSessionMessageItemDto[];
+    } else {
+      const page: SessionMessageListPageDto = rawPayload as SessionMessageListPageDto;
+      if (page.data !== undefined && Array.isArray(page.data)) {
+        rawItems = page.data;
+        cursor = page.cursor;
+        isPaginatedWrapper = true;
+      }
+    }
+
+    // 探测是否按时间倒序返回（v2 分页接口默认 desc）
+    let firstTs: number = -1;
+    let lastTs: number = -1;
+    for (let i: number = 0; i < rawItems.length; i++) {
+      const ts: number = LanOpenCodeClient.extractMessageCreatedAt(rawItems[i]);
+      if (ts > 0) {
+        if (firstTs < 0) {
+          firstTs = ts;
+        }
+        lastTs = ts;
+      }
+    }
+    const appearsDescending: boolean =
+      (firstTs > 0 && lastTs > 0 && firstTs > lastTs) ||
+      (isPaginatedWrapper && (firstTs <= 0 || firstTs >= lastTs));
+
+    const orderedInput: RawSessionMessageItemDto[] = appearsDescending
+      ? rawItems.slice().reverse()
+      : rawItems.slice();
+
+    const indexed: IndexedRawMessageItem[] = [];
+    for (let i: number = 0; i < orderedInput.length; i++) {
+      indexed.push({
+        item: orderedInput[i],
+        createdAt: LanOpenCodeClient.extractMessageCreatedAt(orderedInput[i]),
+        orderIndex: i
+      });
+    }
+
+    indexed.sort((a: IndexedRawMessageItem, b: IndexedRawMessageItem): number => {
+      if (a.createdAt !== b.createdAt) {
+        return a.createdAt - b.createdAt;
+      }
+      return a.orderIndex - b.orderIndex;
+    });
+
+    const messages: SessionMessageEnvelopeDto[] = [];
+    let endedWithIdle: boolean = false;
+    let latestIdleOutcome: string | undefined = undefined;
+
+    for (let i: number = 0; i < indexed.length; i++) {
+      const raw: RawSessionMessageItemDto = indexed[i].item;
+      if (raw.type === 'idle') {
+        endedWithIdle = true;
+        if (typeof raw.outcome === 'string' && raw.outcome.length > 0) {
+          latestIdleOutcome = raw.outcome;
+        }
+        continue;
+      }
+
+      const normalized: SessionMessageEnvelopeDto | undefined = LanOpenCodeClient.normalizeMessageItem(
+        raw,
+        fallbackSessionId,
+        i
+      );
+      if (normalized !== undefined) {
+        messages.push(normalized);
+        endedWithIdle = false;
+      }
+    }
+
+    return {
+      messages: messages,
+      cursor: cursor,
+      endedWithIdle: endedWithIdle,
+      latestIdleOutcome: latestIdleOutcome
+    };
+  }
+
+  /**
+   * API-06: 发送用户指令
+   * - OpenCode v2 优先调用 POST /api/session/:id/prompt，扁平请求体 {"text": "...", "id": "msg_..."}
+   * - 仅当服务端返回 HTTP 404 时平滑回退旧版 POST /api/session/:id/prompt_async
    */
   public async promptAsync(sessionId: string, text: string, options?: PromptAsyncOptionsDto): Promise<void> {
     const encodedId: string = encodeURIComponent(sessionId);
-    const textPart: PromptTextPartInputDto = {
-      type: 'text',
-      text: text
+    const clientMsgId: string = this.resolveClientMessageId(options?.messageID);
+    const v2Payload: PromptV2RequestDto = {
+      text: text,
+      id: clientMsgId
     };
-    const payload: PromptAsyncRequestDto = {
-      messageID: options?.messageID,
-      model: options?.model,
-      agent: options?.agent,
-      noReply: options?.noReply,
-      system: options?.system,
-      parts: [textPart]
-    };
-    await this.restClient.postVoid(`/session/${encodedId}/prompt_async`, payload);
+    if (options?.agent !== undefined && options.agent.length > 0) {
+      v2Payload.agent = options.agent;
+    }
+    if (options?.model !== undefined) {
+      v2Payload.model = options.model;
+    }
+
+    const v2Path: string = `/session/${encodedId}/prompt`;
+    const rawResp: RestRawResponse = await this.executeRawRequest('POST', v2Path, v2Payload);
+    if (rawResp.statusCode >= 200 && rawResp.statusCode < 300) {
+      return;
+    }
+
+    if (rawResp.statusCode === 404) {
+      const textPart: PromptTextPartInputDto = {
+        type: 'text',
+        text: text
+      };
+      const legacyPayload: PromptAsyncRequestDto = {
+        messageID: clientMsgId,
+        model: options?.model,
+        agent: options?.agent,
+        noReply: options?.noReply,
+        system: options?.system,
+        parts: [textPart]
+      };
+      await this.executePostVoid(`/session/${encodedId}/prompt_async`, legacyPayload);
+      return;
+    }
+
+    throw new OpenCodeHttpError(
+      rawResp.statusCode,
+      'POST',
+      v2Path,
+      `发送消息失败 (HTTP ${rawResp.statusCode})`,
+      rawResp.bodyText
+    );
   }
 
   /**
-   * API-07: POST /api/session/:id/abort 中断正在生成的会话任务
+   * API-07: 中断正在生成的会话任务
+   * - OpenCode v2 真实中断端点为 POST /api/session/:id/interrupt?resume=true（Content-Type: application/json, body: {}）
+   * - 仅当遇到 HTTP 404 时平滑回退旧版 POST /api/session/:id/abort
    */
   public async abortSession(sessionId: string): Promise<boolean> {
     const encodedId: string = encodeURIComponent(sessionId);
-    const raw: RestRawResponse = await this.restClient.requestRaw('POST', `/session/${encodedId}/abort`);
-    if (raw.statusCode < 200 || raw.statusCode >= 300) {
+    const interruptPath: string = `/session/${encodedId}/interrupt?resume=true`;
+    const emptyBody: SessionInterruptRequestDto = {};
+
+    const interruptResp: RestRawResponse = await this.executeRawRequest('POST', interruptPath, emptyBody);
+    if (interruptResp.statusCode >= 200 && interruptResp.statusCode < 300) {
+      return interruptResp.bodyText.trim() !== 'false';
+    }
+
+    if (interruptResp.statusCode === 404) {
+      const abortPath: string = `/session/${encodedId}/abort`;
+      const abortResp: RestRawResponse = await this.executeRawRequest('POST', abortPath);
+      if (abortResp.statusCode >= 200 && abortResp.statusCode < 300) {
+        return abortResp.bodyText.trim() !== 'false';
+      }
       throw new OpenCodeHttpError(
-        raw.statusCode,
+        abortResp.statusCode,
         'POST',
-        `/session/${encodedId}/abort`,
-        `中断会话任务失败 (HTTP ${raw.statusCode})`,
-        raw.bodyText
+        abortPath,
+        `中断会话任务失败 (HTTP ${abortResp.statusCode})`,
+        abortResp.bodyText
       );
     }
-    const trimmed: string = raw.bodyText.trim();
-    if (trimmed === 'false') {
-      return false;
-    }
-    return true;
+
+    throw new OpenCodeHttpError(
+      interruptResp.statusCode,
+      'POST',
+      interruptPath,
+      `中断会话任务失败 (HTTP ${interruptResp.statusCode})`,
+      interruptResp.bodyText
+    );
   }
 
   /**
-   * API-08: GET /api/session/:id/diff 获取会话代码变更列表（兼容 file/path、diff/patch 与 before/after）
+   * API-08: GET /api/session/:id/diff 获取会话代码变更列表
    */
   public async getSessionDiff(sessionId: string): Promise<FileDiffDto[]> {
     const encodedId: string = encodeURIComponent(sessionId);
-    const diffs: FileDiffDto[] = await this.restClient.getJson<FileDiffDto[]>(`/session/${encodedId}/diff`);
+    const diffs: FileDiffDto[] = await this.executeGetJson<FileDiffDto[]>(`/session/${encodedId}/diff`);
     const normalized: FileDiffDto[] = [];
     for (let i: number = 0; i < diffs.length; i++) {
       const item: FileDiffDto = diffs[i];
@@ -401,21 +687,33 @@ export class LanOpenCodeClient implements IOpenCodeClient {
 
   /**
    * API-09: GET /api/permission 拉取服务端所有待处理权限请求
+   * OpenCode v2 已废弃该端点（返回 404/400），遇到 404/400 静默返回空数组不报错。
    */
   public async listPendingPermissions(): Promise<PermissionRequestDto[]> {
-    const rawList: RawPermissionRequestDto[] = await this.restClient.getJson<RawPermissionRequestDto[]>('/permission');
-    const result: PermissionRequestDto[] = [];
-    for (let i: number = 0; i < rawList.length; i++) {
-      const norm: PermissionRequestDto | undefined = LanOpenCodeClient.normalizePermissionDto(rawList[i]);
-      if (norm !== undefined) {
-        result.push(norm);
+    try {
+      const rawList: RawPermissionRequestDto[] =
+        await this.executeGetJson<RawPermissionRequestDto[]>('/permission');
+      const result: PermissionRequestDto[] = [];
+      for (let i: number = 0; i < rawList.length; i++) {
+        const norm: PermissionRequestDto | undefined = LanOpenCodeClient.normalizePermissionDto(rawList[i]);
+        if (norm !== undefined) {
+          result.push(norm);
+        }
       }
+      return result;
+    } catch (err) {
+      if (err instanceof OpenCodeHttpError && (err.statusCode === 400 || err.statusCode === 404)) {
+        return [];
+      }
+      if (err instanceof Error) {
+        throw err;
+      }
+      throw new Error('拉取待处理权限列表失败');
     }
-    return result;
   }
 
   /**
-   * API-10: POST /api/permission/:requestID/reply 提交权限决策（once | always | reject）
+   * API-10 (旧版兼容): POST /api/permission/:requestID/reply 提交权限决策
    */
   public async replyPermission(requestId: string, reply: PermissionDecision, message?: string): Promise<void> {
     const encodedId: string = encodeURIComponent(requestId);
@@ -423,7 +721,19 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       reply: reply,
       message: message
     };
-    await this.restClient.postVoid(`/permission/${encodedId}/reply`, payload);
+    await this.executePostVoid(`/permission/${encodedId}/reply`, payload);
+  }
+
+  /**
+   * API-10 (OpenCode v2): POST /api/session/:sessionID/form/:formID/reply 提交交互表单回复
+   */
+  public async replyForm(sessionId: string, formId: string, answer: Record<string, string>): Promise<void> {
+    const encodedSid: string = encodeURIComponent(sessionId);
+    const encodedFid: string = encodeURIComponent(formId);
+    const payload: FormReplyRequestDto = {
+      answer: answer
+    };
+    await this.executePostVoid(`/session/${encodedSid}/form/${encodedFid}/reply`, payload);
   }
 
   public connectSse(listener: OpenCodeEventListener): void {
@@ -434,7 +744,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   public disconnectSse(): void {
     this.sseManager.disconnect();
     this.activeListener = undefined;
-    this.partTextLengths.clear();
+    this.resetStreamTrackers();
   }
 
   public getSseState(): SseConnectionState {
@@ -453,12 +763,33 @@ export class LanOpenCodeClient implements IOpenCodeClient {
     this.sseManager.dispose();
     this.restClient.close();
     this.activeListener = undefined;
-    this.partTextLengths.clear();
+    this.resetStreamTrackers();
+  }
+
+  /**
+   * 判断事件类型是否属于 OpenCode v2 需静默忽略的后台/元数据事件
+   */
+  public static isSilentlyIgnoredEvent(rawType: string): boolean {
+    if (rawType.length === 0) {
+      return true;
+    }
+    for (let i: number = 0; i < SILENT_EXACT_SSE_EVENTS.length; i++) {
+      if (rawType === SILENT_EXACT_SSE_EVENTS[i]) {
+        return true;
+      }
+    }
+    for (let i: number = 0; i < SILENT_PREFIX_SSE_EVENTS.length; i++) {
+      const prefix: string = SILENT_PREFIX_SSE_EVENTS[i];
+      if (rawType === prefix || rawType.startsWith(`${prefix}.`)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
    * 将单帧原始 SSE 事件归一化为 0..N 条 NormalizedSseEvent
-   * 载荷字段按优先级兼容：raw.data ?? raw.properties ?? raw.payload（同时支持 /global/event 嵌套 payload）
+   * 完整对齐 OpenCode v2 `/api/event` 实测事件，并保留旧版 `/event` 与 `/global/event` 兼容。
    */
   public normalizeSseFrame(frame: RawSseFrame): NormalizedSseEvent[] {
     const trimmedData: string = frame.data.trim();
@@ -475,7 +806,6 @@ export class LanOpenCodeClient implements IOpenCodeClient {
 
     let rawType: string = frame.event;
     let props: SseWirePropertiesDto | undefined = undefined;
-    const directory: string | undefined = envelope.directory;
     let effectiveEventId: string | undefined = frame.id ?? envelope.id;
 
     // 情况 A: 顶层未给 type，由 /global/event 的 payload 嵌套包裹 { directory, payload: { type, data | properties } }
@@ -491,7 +821,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         effectiveEventId = envelope.payload.id;
       }
     } else {
-      // 情况 B: 顶层含 type（如实测 /api/event: { id, type, data } 或 { type, properties } 或 { type, payload }）
+      // 情况 B: 顶层含 type（如实测 /api/event: { id, created, type, location?, data, durable? } 或旧版 { type, properties }）
       if (envelope.type !== undefined && envelope.type.length > 0) {
         rawType = envelope.type;
       }
@@ -502,6 +832,17 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       } else if (envelope.payload !== undefined) {
         props = LanOpenCodeClient.unwrapNestedPayloadProps(envelope.payload);
       }
+    }
+
+    const directory: string | undefined =
+      envelope.directory ??
+      envelope.location?.directory ??
+      props?.location?.directory ??
+      props?.directory;
+
+    // 1. 静默忽略后台与元数据事件（严禁打印噪声日志）
+    if (LanOpenCodeClient.isSilentlyIgnoredEvent(rawType)) {
+      return [];
     }
 
     const out: NormalizedSseEvent[] = [];
@@ -526,7 +867,265 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       return out;
     }
 
-    // 主通道：message.part.delta
+    // 2. OpenCode v2: session.inbox.enqueued（乐观用户消息幂等合并 & 多端实时同步）
+    if (rawType === 'session.inbox.enqueued') {
+      const inboxId: string | undefined = props?.inboxID ?? props?.item?.id ?? props?.id;
+      const sessionId: string | undefined = props?.sessionID ?? props?.item?.sessionID;
+      const inboxText: string = props?.item?.payload?.text ?? props?.text ?? '';
+      out.push({
+        kind: 'session.inbox.enqueued',
+        rawType: rawType,
+        directory: directory,
+        lastEventId: effectiveEventId,
+        sessionId: sessionId,
+        messageId: inboxId,
+        inboxId: inboxId,
+        inboxText: inboxText
+      });
+      return out;
+    }
+
+    // 3. OpenCode v2: session.execution.*（会话运行态维护）
+    if (rawType === 'session.execution.started') {
+      out.push({
+        kind: 'session.status',
+        rawType: rawType,
+        directory: directory,
+        lastEventId: effectiveEventId,
+        sessionId: props?.sessionID,
+        sessionStatus: { type: 'busy' }
+      });
+      return out;
+    }
+
+    if (
+      rawType === 'session.execution.succeeded' ||
+      rawType === 'session.execution.failed' ||
+      rawType === 'session.execution.aborted' ||
+      rawType === 'session.execution.interrupted'
+    ) {
+      const outcome: string =
+        (typeof props?.outcome === 'string' && props.outcome.length > 0)
+          ? props.outcome
+          : rawType.slice('session.execution.'.length);
+      const parsedError: MessageErrorDto | undefined = LanOpenCodeClient.normalizeErrorField(props?.error);
+      out.push({
+        kind: 'session.status',
+        rawType: rawType,
+        directory: directory,
+        lastEventId: effectiveEventId,
+        sessionId: props?.sessionID,
+        sessionStatus: { type: 'idle' },
+        executionOutcome: outcome,
+        error: parsedError
+      });
+      return out;
+    }
+
+    // 4. OpenCode v2: session.step.started / session.step.ended
+    if (rawType === 'session.step.started' || rawType === 'session.step.ended') {
+      const messageId: string | undefined = props?.assistantMessageID ?? props?.messageID;
+      out.push({
+        kind: rawType === 'session.step.started' ? 'session.step.started' : 'session.step.ended',
+        rawType: rawType,
+        directory: directory,
+        lastEventId: effectiveEventId,
+        sessionId: props?.sessionID,
+        messageId: messageId,
+        agent: props?.agent,
+        model: LanOpenCodeClient.extractStepModelName(props?.model),
+        finish: props?.finish ?? props?.reason
+      });
+      return out;
+    }
+
+    // 5. OpenCode v2: session.reasoning.*（独立键 `${assistantMessageID}:reasoning:${ordinal}` 严防串块）
+    if (
+      rawType === 'session.reasoning.started' ||
+      rawType === 'session.reasoning.delta' ||
+      rawType === 'session.reasoning.ended'
+    ) {
+      const messageId: string = props?.assistantMessageID ?? props?.messageID ?? '';
+      if (messageId.length === 0) {
+        return out;
+      }
+      const ordinal: number = this.resolveChannelOrdinal(
+        messageId,
+        'reasoning',
+        rawType === 'session.reasoning.started',
+        props?.ordinal ?? props?.index
+      );
+      const partKey: string = `${messageId}:reasoning:${ordinal}`;
+
+      if (rawType === 'session.reasoning.started') {
+        out.push({
+          kind: 'session.reasoning.started',
+          rawType: rawType,
+          directory: directory,
+          lastEventId: effectiveEventId,
+          sessionId: props?.sessionID,
+          messageId: messageId,
+          partId: partKey,
+          partOrdinal: ordinal,
+          field: 'reasoning'
+        });
+      } else if (rawType === 'session.reasoning.delta') {
+        const deltaText: string = props?.delta ?? '';
+        if (deltaText.length > 0) {
+          out.push({
+            kind: 'session.reasoning.delta',
+            rawType: rawType,
+            directory: directory,
+            lastEventId: effectiveEventId,
+            sessionId: props?.sessionID,
+            messageId: messageId,
+            partId: partKey,
+            partOrdinal: ordinal,
+            field: 'reasoning',
+            deltaText: deltaText,
+            deltaSource: 'delta'
+          });
+        }
+      } else {
+        out.push({
+          kind: 'session.reasoning.ended',
+          rawType: rawType,
+          directory: directory,
+          lastEventId: effectiveEventId,
+          sessionId: props?.sessionID,
+          messageId: messageId,
+          partId: partKey,
+          partOrdinal: ordinal,
+          field: 'reasoning',
+          finalText: props?.text
+        });
+      }
+      return out;
+    }
+
+    // 6. OpenCode v2: session.text.*（独立键 `${assistantMessageID}:text:${ordinal}`）
+    if (
+      rawType === 'session.text.started' ||
+      rawType === 'session.text.delta' ||
+      rawType === 'session.text.ended'
+    ) {
+      const messageId: string = props?.assistantMessageID ?? props?.messageID ?? '';
+      if (messageId.length === 0) {
+        return out;
+      }
+      const ordinal: number = this.resolveChannelOrdinal(
+        messageId,
+        'text',
+        rawType === 'session.text.started',
+        props?.ordinal ?? props?.index
+      );
+      const partKey: string = `${messageId}:text:${ordinal}`;
+
+      if (rawType === 'session.text.started') {
+        out.push({
+          kind: 'session.text.started',
+          rawType: rawType,
+          directory: directory,
+          lastEventId: effectiveEventId,
+          sessionId: props?.sessionID,
+          messageId: messageId,
+          partId: partKey,
+          partOrdinal: ordinal,
+          field: 'text'
+        });
+      } else if (rawType === 'session.text.delta') {
+        const deltaText: string = props?.delta ?? '';
+        if (deltaText.length > 0) {
+          out.push({
+            kind: 'session.text.delta',
+            rawType: rawType,
+            directory: directory,
+            lastEventId: effectiveEventId,
+            sessionId: props?.sessionID,
+            messageId: messageId,
+            partId: partKey,
+            partOrdinal: ordinal,
+            field: 'text',
+            deltaText: deltaText,
+            deltaSource: 'delta'
+          });
+        }
+      } else {
+        out.push({
+          kind: 'session.text.ended',
+          rawType: rawType,
+          directory: directory,
+          lastEventId: effectiveEventId,
+          sessionId: props?.sessionID,
+          messageId: messageId,
+          partId: partKey,
+          partOrdinal: ordinal,
+          field: 'text',
+          finalText: props?.text
+        });
+      }
+      return out;
+    }
+
+    // 7. OpenCode v2: session.tool.* 全生命周期事件
+    if (
+      rawType === 'session.tool.input.started' ||
+      rawType === 'session.tool.called' ||
+      rawType === 'session.tool.progress' ||
+      rawType === 'session.tool.success' ||
+      rawType === 'session.tool.error' ||
+      rawType === 'session.tool.failed'
+    ) {
+      const toolEvent: NormalizedSseEvent | undefined = this.normalizeV2ToolEvent(
+        rawType,
+        props,
+        directory,
+        effectiveEventId
+      );
+      if (toolEvent !== undefined) {
+        out.push(toolEvent);
+      }
+      return out;
+    }
+
+    // 8. OpenCode v2: form.created / form.replied 交互表单事件
+    if (rawType === 'form.created') {
+      let rawForm: RawFormRequestDto | undefined = undefined;
+      if (props !== undefined) {
+        rawForm = props.form !== undefined ? props.form : (props as Object as RawFormRequestDto);
+      }
+      const formDto: FormRequestDto | undefined =
+        rawForm !== undefined ? LanOpenCodeClient.normalizeFormRequestDto(rawForm, props?.sessionID) : undefined;
+      if (formDto !== undefined) {
+        out.push({
+          kind: 'form.created',
+          rawType: rawType,
+          directory: directory,
+          lastEventId: effectiveEventId,
+          sessionId: formDto.sessionID,
+          formId: formDto.id,
+          formRequest: formDto
+        });
+      }
+      return out;
+    }
+
+    if (rawType === 'form.replied') {
+      const formId: string | undefined = props?.id ?? props?.formID ?? props?.form?.id;
+      const sessionId: string | undefined = props?.sessionID ?? props?.form?.sessionID;
+      out.push({
+        kind: 'form.replied',
+        rawType: rawType,
+        directory: directory,
+        lastEventId: effectiveEventId,
+        sessionId: sessionId,
+        formId: formId,
+        formAnswer: props?.answer
+      });
+      return out;
+    }
+
+    // 9. 次级兼容通道：旧版 message.part.delta
     if (rawType === 'message.part.delta') {
       const sessionId: string | undefined = props?.sessionID;
       const messageId: string | undefined = props?.messageID;
@@ -556,7 +1155,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       return out;
     }
 
-    // 兜底差分通道 + Part 状态更新：message.part.updated
+    // 10. 次级兼容通道：旧版 message.part.updated（含长度差分兜底）
     if (rawType === 'message.part.updated') {
       const part: MessagePartDto | undefined = LanOpenCodeClient.extractMessagePartFromProps(props);
       if (part === undefined) {
@@ -722,7 +1321,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         directory: directory,
         lastEventId: effectiveEventId,
         sessionId: props?.sessionID,
-        error: props?.error
+        error: LanOpenCodeClient.normalizeErrorField(props?.error)
       });
       return out;
     }
@@ -759,6 +1358,14 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       return out;
     }
 
+    // 仅对真正未知的新事件类型在 hilog 输出简明 type 与顶层 keys 摘要（严禁打印任何凭据或字段值）
+    const topKeys: string = props !== undefined ? Object.keys(props).join(',') : '';
+    try {
+      hilog.debug(LOG_DOMAIN, LOG_TAG, 'Unknown SSE event type=%{public}s keys=[%{public}s]', rawType, topKeys);
+    } catch {
+      // 本地单测环境无原生 HiLog 时静默忽略
+    }
+
     out.push({
       kind: 'raw.unknown',
       rawType: rawType,
@@ -767,6 +1374,214 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       sessionId: props?.sessionID
     });
     return out;
+  }
+
+  private async executeRawRequest(
+    method: 'GET' | 'POST',
+    path: string,
+    jsonBody?: Object
+  ): Promise<RestRawResponse> {
+    if (this.restRequestOverride !== undefined) {
+      return await this.restRequestOverride(method, path, jsonBody);
+    }
+    return await this.restClient.requestRaw(method, path, jsonBody);
+  }
+
+  private async executeGetJson<T>(path: string): Promise<T> {
+    if (this.restRequestOverride === undefined) {
+      return await this.restClient.getJson<T>(path);
+    }
+    const raw: RestRawResponse = await this.restRequestOverride('GET', path, undefined);
+    if (raw.statusCode < 200 || raw.statusCode >= 300) {
+      throw new OpenCodeHttpError(
+        raw.statusCode,
+        'GET',
+        path,
+        `服务端响应错误 HTTP ${raw.statusCode} (GET ${path})`,
+        raw.bodyText
+      );
+    }
+    return JSON.parse(raw.bodyText) as T;
+  }
+
+  private async executePostJson<T>(path: string, body?: Object): Promise<T> {
+    if (this.restRequestOverride === undefined) {
+      return await this.restClient.postJson<T>(path, body);
+    }
+    const raw: RestRawResponse = await this.restRequestOverride('POST', path, body);
+    if (raw.statusCode < 200 || raw.statusCode >= 300) {
+      throw new OpenCodeHttpError(
+        raw.statusCode,
+        'POST',
+        path,
+        `服务端响应错误 HTTP ${raw.statusCode} (POST ${path})`,
+        raw.bodyText
+      );
+    }
+    return JSON.parse(raw.bodyText) as T;
+  }
+
+  private async executePostVoid(path: string, body?: Object): Promise<void> {
+    if (this.restRequestOverride === undefined) {
+      await this.restClient.postVoid(path, body);
+      return;
+    }
+    const raw: RestRawResponse = await this.restRequestOverride('POST', path, body);
+    if (raw.statusCode < 200 || raw.statusCode >= 300) {
+      throw new OpenCodeHttpError(
+        raw.statusCode,
+        'POST',
+        path,
+        `服务端响应错误 HTTP ${raw.statusCode} (POST ${path})`,
+        raw.bodyText
+      );
+    }
+  }
+
+  private resolveClientMessageId(preferredId?: string): string {
+    if (preferredId !== undefined && preferredId.trim().length > 0) {
+      return preferredId.trim();
+    }
+    this.clientMessageSeq++;
+    return `msg_${Date.now()}_${this.clientMessageSeq}`;
+  }
+
+  private resetStreamTrackers(): void {
+    this.partTextLengths.clear();
+    this.activeReasoningOrdinals.clear();
+    this.nextReasoningOrdinals.clear();
+    this.activeTextOrdinals.clear();
+    this.nextTextOrdinals.clear();
+    this.toolCallContexts.clear();
+  }
+
+  private resolveChannelOrdinal(
+    messageId: string,
+    channel: 'reasoning' | 'text',
+    isStartEvent: boolean,
+    explicitOrdinal?: number
+  ): number {
+    const activeMap: Map<string, number> =
+      channel === 'reasoning' ? this.activeReasoningOrdinals : this.activeTextOrdinals;
+    const nextMap: Map<string, number> =
+      channel === 'reasoning' ? this.nextReasoningOrdinals : this.nextTextOrdinals;
+
+    if (explicitOrdinal !== undefined && explicitOrdinal >= 0) {
+      this.setBoundedNumber(activeMap, messageId, explicitOrdinal);
+      const knownNext: number = nextMap.get(messageId) ?? 0;
+      if (explicitOrdinal + 1 > knownNext) {
+        this.setBoundedNumber(nextMap, messageId, explicitOrdinal + 1);
+      }
+      return explicitOrdinal;
+    }
+
+    if (isStartEvent) {
+      const assigned: number = nextMap.get(messageId) ?? 0;
+      this.setBoundedNumber(activeMap, messageId, assigned);
+      this.setBoundedNumber(nextMap, messageId, assigned + 1);
+      return assigned;
+    }
+
+    return activeMap.get(messageId) ?? 0;
+  }
+
+  private setBoundedNumber(map: Map<string, number>, key: string, value: number): void {
+    if (!map.has(key) && map.size >= MAX_TRACKED_ORDINALS) {
+      const oldest: IteratorResult<string> = map.keys().next();
+      if (!oldest.done && oldest.value !== undefined) {
+        map.delete(oldest.value);
+      }
+    }
+    map.set(key, value);
+  }
+
+  private normalizeV2ToolEvent(
+    rawType: string,
+    props: SseWirePropertiesDto | undefined,
+    directory: string | undefined,
+    effectiveEventId: string | undefined
+  ): NormalizedSseEvent | undefined {
+    const toolCallId: string | undefined = props?.id ?? props?.callID;
+    if (toolCallId === undefined || toolCallId.length === 0) {
+      return undefined;
+    }
+
+    const cached: ToolCallTrackContext | undefined = this.toolCallContexts.get(toolCallId);
+    const sessionId: string = props?.sessionID ?? cached?.sessionId ?? '';
+    const messageId: string = props?.assistantMessageID ?? props?.messageID ?? cached?.messageId ?? '';
+    const explicitToolName: string | undefined =
+      props?.name ?? (typeof props?.tool === 'string' ? props.tool : undefined);
+    const toolName: string =
+      (explicitToolName !== undefined && explicitToolName.length > 0)
+        ? explicitToolName
+        : (cached?.toolName ?? 'tool');
+
+    if (this.toolCallContexts.size >= MAX_TRACKED_TOOL_CONTEXTS && !this.toolCallContexts.has(toolCallId)) {
+      const oldest: IteratorResult<string> = this.toolCallContexts.keys().next();
+      if (!oldest.done && oldest.value !== undefined) {
+        this.toolCallContexts.delete(oldest.value);
+      }
+    }
+    this.toolCallContexts.set(toolCallId, {
+      sessionId: sessionId,
+      messageId: messageId,
+      toolName: toolName
+    });
+
+    let phase: ToolLifecyclePhase = 'progress';
+    let status: ToolRunStatus = 'running';
+    if (rawType === 'session.tool.input.started') {
+      phase = 'input_started';
+      status = 'running';
+    } else if (rawType === 'session.tool.called') {
+      phase = 'called';
+      status = 'running';
+    } else if (rawType === 'session.tool.progress') {
+      phase = 'progress';
+      status = 'running';
+    } else if (rawType === 'session.tool.success') {
+      phase = 'success';
+      status = 'completed';
+    } else {
+      phase = 'error';
+      status = 'error';
+    }
+
+    const baseState: ToolStateDto = {
+      status: status,
+      input: props?.input ?? props?.state?.input,
+      content: props?.content ?? props?.state?.content,
+      output: props?.output ?? props?.state?.output,
+      title: props?.title ?? props?.state?.title,
+      error: LanOpenCodeClient.extractErrorMessageText(props?.error) ?? props?.state?.error,
+      metadata: props?.metadata ?? props?.state?.metadata
+    };
+    const normalizedState: ToolStateDto = LanOpenCodeClient.normalizeToolState(baseState, status);
+
+    const part: MessagePartDto = {
+      id: toolCallId,
+      sessionID: sessionId,
+      messageID: messageId,
+      type: 'tool',
+      tool: toolName,
+      name: toolName,
+      callID: toolCallId,
+      state: normalizedState
+    };
+
+    return {
+      kind: 'session.tool.updated',
+      rawType: rawType,
+      directory: directory,
+      lastEventId: effectiveEventId,
+      sessionId: sessionId.length > 0 ? sessionId : undefined,
+      messageId: messageId.length > 0 ? messageId : undefined,
+      partId: toolCallId,
+      toolLifecyclePhase: phase,
+      toolCallId: toolCallId,
+      toolName: toolName,
+      part: part
+    };
   }
 
   private handleIncomingSseFrame(frame: RawSseFrame): void {
@@ -810,6 +1625,16 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       return payload.properties;
     }
     return payload;
+  }
+
+  private static extractMessageCreatedAt(raw: RawSessionMessageItemDto): number {
+    if (raw.info !== undefined && raw.info.time !== undefined && typeof raw.info.time.created === 'number') {
+      return raw.info.time.created;
+    }
+    if (raw.time !== undefined && typeof raw.time.created === 'number') {
+      return raw.time.created;
+    }
+    return 0;
   }
 
   private static normalizeSessionDto(raw: SessionDto): SessionDto {
@@ -861,7 +1686,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         id: props.id,
         sessionID: props.sessionID,
         role: props.role,
-        error: props.error
+        error: LanOpenCodeClient.normalizeErrorField(props.error)
       };
     }
     return undefined;
@@ -872,7 +1697,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       return undefined;
     }
     if (props.part !== undefined) {
-      return props.part;
+      return LanOpenCodeClient.normalizeSingleLegacyPart(props.part);
     }
     if (
       props.id !== undefined &&
@@ -880,18 +1705,44 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       props.messageID !== undefined &&
       props.type !== undefined
     ) {
-      return {
+      return LanOpenCodeClient.normalizeSingleLegacyPart({
         id: props.id,
         sessionID: props.sessionID,
         messageID: props.messageID,
         type: props.type,
         text: props.text,
-        tool: typeof props.tool === 'string' ? props.tool : undefined,
+        tool: typeof props.tool === 'string' ? props.tool : props.name,
+        name: props.name,
         callID: props.callID,
         state: props.state
-      };
+      });
     }
     return undefined;
+  }
+
+  private static normalizeSingleLegacyPart(part: MessagePartDto): MessagePartDto {
+    if (part.type === 'tool' && part.state !== undefined) {
+      const normalizedState: ToolStateDto = LanOpenCodeClient.normalizeToolState(part.state);
+      const resolvedTool: string = part.tool ?? part.name ?? 'tool';
+      return {
+        id: part.id,
+        sessionID: part.sessionID,
+        messageID: part.messageID,
+        type: part.type,
+        ordinal: part.ordinal,
+        text: part.text,
+        tool: resolvedTool,
+        name: resolvedTool,
+        callID: part.callID ?? part.id,
+        state: normalizedState,
+        files: part.files,
+        hash: part.hash,
+        reason: part.reason,
+        snapshot: part.snapshot,
+        time: part.time
+      };
+    }
+    return part;
   }
 
   private static buildPartKey(messageId: string, partId: string, field: string): string {
@@ -900,33 +1751,391 @@ export class LanOpenCodeClient implements IOpenCodeClient {
 
   private static normalizeMessageItem(
     raw: RawSessionMessageItemDto,
-    fallbackSessionId: string
+    fallbackSessionId: string,
+    indexHint: number
   ): SessionMessageEnvelopeDto | undefined {
-    const parts: MessagePartDto[] = raw.parts ?? [];
+    // 1. 兜底兼容旧版 { info, parts } 结构
     if (raw.info !== undefined) {
+      const legacyParts: MessagePartDto[] = [];
+      const rawParts: MessagePartDto[] = raw.parts ?? [];
+      for (let i: number = 0; i < rawParts.length; i++) {
+        const p: MessagePartDto = rawParts[i];
+        if (p.type === 'reasoning') {
+          const rText: string = typeof p.text === 'string' ? p.text : '';
+          if (rText.trim().length === 0) {
+            continue;
+          }
+        }
+        legacyParts.push(LanOpenCodeClient.normalizeSingleLegacyPart(p));
+      }
       return {
         info: raw.info,
-        parts: parts
+        parts: legacyParts
       };
     }
-    if (raw.id !== undefined && raw.role !== undefined) {
-      const synthesizedInfo: MessageInfoDto = {
-        id: raw.id,
-        sessionID: raw.sessionID ?? fallbackSessionId,
-        role: raw.role,
-        time: raw.time,
-        parentID: raw.parentID,
-        modelID: raw.modelID,
-        providerID: raw.providerID,
-        agent: raw.agent,
-        error: raw.error
-      };
+
+    // 2. OpenCode v2 扁平消息结构：{ type: 'user' | 'assistant', id, text, content[], metadata, time }
+    const resolvedRole: MessageRole | undefined =
+      raw.type === 'user' || raw.role === 'user'
+        ? 'user'
+        : (raw.type === 'assistant' || raw.role === 'assistant'
+          ? 'assistant'
+          : (raw.type === 'system' || raw.role === 'system' ? 'system' : undefined));
+
+    if (resolvedRole === undefined) {
+      return undefined;
+    }
+
+    const msgId: string =
+      (typeof raw.id === 'string' && raw.id.length > 0)
+        ? raw.id
+        : `${resolvedRole}_${indexHint}`;
+    const sid: string =
+      (typeof raw.sessionID === 'string' && raw.sessionID.length > 0)
+        ? raw.sessionID
+        : fallbackSessionId;
+
+    const info: MessageInfoDto = {
+      id: msgId,
+      sessionID: sid,
+      role: resolvedRole,
+      time: raw.time,
+      parentID: raw.parentID,
+      modelID: raw.modelID,
+      providerID: raw.providerID,
+      agent: raw.agent,
+      error: raw.error
+    };
+
+    if (resolvedRole === 'user') {
+      const userText: string = LanOpenCodeClient.resolveV2UserText(raw);
+      const userParts: MessagePartDto[] = [];
+      if (userText.length > 0) {
+        userParts.push({
+          id: `${msgId}:text:0`,
+          sessionID: sid,
+          messageID: msgId,
+          type: 'text',
+          ordinal: 0,
+          text: userText
+        });
+      }
       return {
-        info: synthesizedInfo,
-        parts: parts
+        info: info,
+        parts: userParts
       };
     }
-    return undefined;
+
+    // assistant / system：遍历 v2 content[]（兜底 parts[]）
+    const normalizedParts: MessagePartDto[] = [];
+    if (raw.content !== undefined && Array.isArray(raw.content)) {
+      let reasoningOrd: number = 0;
+      let textOrd: number = 0;
+      let toolOrd: number = 0;
+
+      for (let i: number = 0; i < raw.content.length; i++) {
+        const item: RawAssistantContentItemDto = raw.content[i];
+        const itemType: string = item.type ?? '';
+
+        if (itemType === 'reasoning') {
+          const rText: string = typeof item.text === 'string' ? item.text : '';
+          if (rText.trim().length === 0) {
+            // 空思考或加密摘要（如 reasoning.encrypted）直接跳过不生成思考块
+            continue;
+          }
+          const ord: number = item.ordinal !== undefined ? item.ordinal : reasoningOrd;
+          reasoningOrd = Math.max(reasoningOrd + 1, ord + 1);
+          normalizedParts.push({
+            id: item.id ?? `${msgId}:reasoning:${ord}`,
+            sessionID: sid,
+            messageID: msgId,
+            type: 'reasoning',
+            ordinal: ord,
+            text: rText,
+            time: item.time
+          });
+        } else if (itemType === 'text') {
+          const tText: string = typeof item.text === 'string' ? item.text : '';
+          const ord: number = item.ordinal !== undefined ? item.ordinal : textOrd;
+          textOrd = Math.max(textOrd + 1, ord + 1);
+          normalizedParts.push({
+            id: item.id ?? `${msgId}:text:${ord}`,
+            sessionID: sid,
+            messageID: msgId,
+            type: 'text',
+            ordinal: ord,
+            text: tText,
+            time: item.time
+          });
+        } else if (itemType === 'tool') {
+          const callId: string = item.id ?? item.callID ?? `${msgId}:tool:${toolOrd}`;
+          toolOrd++;
+          const toolName: string = item.name ?? item.tool ?? 'tool';
+          const normalizedState: ToolStateDto = LanOpenCodeClient.normalizeToolState(item.state);
+          normalizedParts.push({
+            id: callId,
+            sessionID: sid,
+            messageID: msgId,
+            type: 'tool',
+            tool: toolName,
+            name: toolName,
+            callID: callId,
+            state: normalizedState,
+            time: item.time
+          });
+        }
+      }
+    } else if (raw.parts !== undefined && Array.isArray(raw.parts)) {
+      for (let i: number = 0; i < raw.parts.length; i++) {
+        const p: MessagePartDto = raw.parts[i];
+        if (p.type === 'reasoning') {
+          const rText: string = typeof p.text === 'string' ? p.text : '';
+          if (rText.trim().length === 0) {
+            continue;
+          }
+        }
+        normalizedParts.push(LanOpenCodeClient.normalizeSingleLegacyPart(p));
+      }
+    } else if (typeof raw.text === 'string' && raw.text.length > 0) {
+      normalizedParts.push({
+        id: `${msgId}:text:0`,
+        sessionID: sid,
+        messageID: msgId,
+        type: 'text',
+        ordinal: 0,
+        text: raw.text
+      });
+    }
+
+    return {
+      info: info,
+      parts: normalizedParts
+    };
+  }
+
+  private static resolveV2UserText(raw: RawSessionMessageItemDto): string {
+    if (typeof raw.text === 'string' && raw.text.length > 0) {
+      return raw.text;
+    }
+    if (raw.metadata !== undefined && typeof raw.metadata.displayText === 'string' && raw.metadata.displayText.length > 0) {
+      return raw.metadata.displayText;
+    }
+    if (raw.parts !== undefined && Array.isArray(raw.parts)) {
+      const segments: string[] = [];
+      for (let i: number = 0; i < raw.parts.length; i++) {
+        const p: MessagePartDto = raw.parts[i];
+        if (p.type === 'text' && typeof p.text === 'string' && p.text.length > 0) {
+          segments.push(p.text);
+        }
+      }
+      if (segments.length > 0) {
+        return segments.join('\n');
+      }
+    }
+    return '';
+  }
+
+  /**
+   * 归一化工具状态：拼接 state.content[] 中 type === 'text' 的文本（兜底 state.output），
+   * 并提取 state.metadata.exit / truncated / files 摘要。
+   */
+  public static normalizeToolState(rawState?: ToolStateDto, fallbackStatus: ToolRunStatus = 'running'): ToolStateDto {
+    const status: ToolRunStatus =
+      rawState !== undefined &&
+      (rawState.status === 'pending' ||
+        rawState.status === 'running' ||
+        rawState.status === 'completed' ||
+        rawState.status === 'error')
+        ? rawState.status
+        : fallbackStatus;
+
+    const joinedContentText: string = LanOpenCodeClient.extractToolContentText(rawState?.content);
+    const resolvedOutput: string | undefined =
+      joinedContentText.length > 0 ? joinedContentText : rawState?.output;
+
+    let exitCode: number | undefined = rawState?.exitCode;
+    let truncated: boolean | undefined = rawState?.truncated;
+    let files: ToolFileSummaryDto[] | undefined = rawState?.files;
+
+    if (rawState?.metadata !== undefined) {
+      const metaObj: ToolMetadataDto = rawState.metadata as Object as ToolMetadataDto;
+      if (exitCode === undefined && typeof metaObj.exit === 'number') {
+        exitCode = metaObj.exit;
+      }
+      if (truncated === undefined && typeof metaObj.truncated === 'boolean') {
+        truncated = metaObj.truncated;
+      }
+      if (files === undefined && metaObj.files !== undefined && Array.isArray(metaObj.files)) {
+        const normalizedFiles: ToolFileSummaryDto[] = [];
+        for (let i: number = 0; i < metaObj.files.length; i++) {
+          const f: ToolFileSummaryDto = metaObj.files[i];
+          const resolvedPath: string =
+            (typeof f.path === 'string' && f.path.length > 0)
+              ? f.path
+              : (typeof f.file === 'string' ? f.file : '');
+          normalizedFiles.push({
+            path: resolvedPath,
+            file: resolvedPath,
+            patch: f.patch ?? f.diff,
+            diff: f.diff ?? f.patch,
+            additions: f.additions,
+            deletions: f.deletions,
+            status: f.status
+          });
+        }
+        files = normalizedFiles;
+      }
+    }
+
+    return {
+      status: status,
+      input: rawState?.input,
+      raw: rawState?.raw,
+      content: rawState?.content,
+      output: resolvedOutput,
+      title: rawState?.title,
+      error: rawState?.error,
+      metadata: rawState?.metadata,
+      exitCode: exitCode,
+      truncated: truncated,
+      files: files,
+      time: rawState?.time
+    };
+  }
+
+  private static extractToolContentText(content?: ToolOutputContentDto[]): string {
+    if (content === undefined || !Array.isArray(content) || content.length === 0) {
+      return '';
+    }
+    const textChunks: string[] = [];
+    for (let i: number = 0; i < content.length; i++) {
+      const item: ToolOutputContentDto = content[i];
+      if (item !== undefined && item.type === 'text' && typeof item.text === 'string') {
+        textChunks.push(item.text);
+      }
+    }
+    return textChunks.join('\n');
+  }
+
+  private static extractStepModelName(model?: string | SseStepModelDto): string | undefined {
+    if (model === undefined) {
+      return undefined;
+    }
+    if (typeof model === 'string') {
+      return model;
+    }
+    const provider: string = typeof model.providerID === 'string' ? model.providerID : '';
+    const modelId: string = model.modelID ?? model.id ?? model.name ?? '';
+    if (provider.length > 0 && modelId.length > 0) {
+      return `${provider}/${modelId}`;
+    }
+    return modelId.length > 0 ? modelId : undefined;
+  }
+
+  private static normalizeErrorField(err?: MessageErrorDto | string): MessageErrorDto | undefined {
+    if (err === undefined) {
+      return undefined;
+    }
+    if (typeof err === 'string') {
+      return {
+        name: 'Error',
+        message: err
+      };
+    }
+    return err;
+  }
+
+  private static extractErrorMessageText(err?: MessageErrorDto | string): string | undefined {
+    if (err === undefined) {
+      return undefined;
+    }
+    if (typeof err === 'string') {
+      return err;
+    }
+    if (typeof err.message === 'string' && err.message.length > 0) {
+      return err.message;
+    }
+    if (err.data !== undefined && typeof err.data.message === 'string' && err.data.message.length > 0) {
+      return err.data.message;
+    }
+    return err.name;
+  }
+
+  private static normalizeFormRequestDto(
+    raw: RawFormRequestDto,
+    fallbackSessionId?: string
+  ): FormRequestDto | undefined {
+    const id: string | undefined = raw.id ?? raw.formID;
+    const sessionId: string | undefined = raw.sessionID ?? fallbackSessionId;
+    if (id === undefined || id.length === 0 || sessionId === undefined || sessionId.length === 0) {
+      return undefined;
+    }
+
+    const fields: FormFieldDto[] = [];
+    if (raw.fields !== undefined && Array.isArray(raw.fields)) {
+      for (let i: number = 0; i < raw.fields.length; i++) {
+        const f: RawFormFieldDto = raw.fields[i];
+        const key: string =
+          (typeof f.key === 'string' && f.key.length > 0)
+            ? f.key
+            : ((typeof f.name === 'string' && f.name.length > 0)
+              ? f.name
+              : ((typeof f.id === 'string' && f.id.length > 0) ? f.id : `field_${i}`));
+        const label: string =
+          (typeof f.label === 'string' && f.label.length > 0)
+            ? f.label
+            : ((typeof f.title === 'string' && f.title.length > 0) ? f.title : key);
+
+        let normalizedOptions: FormFieldOptionDto[] | undefined = undefined;
+        if (f.options !== undefined && Array.isArray(f.options)) {
+          normalizedOptions = [];
+          for (let j: number = 0; j < f.options.length; j++) {
+            const rawOpt: Object = f.options[j];
+            if (typeof rawOpt === 'string') {
+              normalizedOptions.push({ label: rawOpt, value: rawOpt });
+            } else if (rawOpt !== undefined && typeof rawOpt === 'object') {
+              const objOpt: RawOptionObjectDto = rawOpt as RawOptionObjectDto;
+              const optValue: string = objOpt.value ?? objOpt.id ?? objOpt.label ?? objOpt.title ?? '';
+              const optLabel: string = objOpt.label ?? objOpt.title ?? optValue;
+              if (optValue.length > 0 || optLabel.length > 0) {
+                normalizedOptions.push({
+                  label: optLabel,
+                  value: optValue.length > 0 ? optValue : optLabel,
+                  description: objOpt.description
+                });
+              }
+            }
+          }
+        }
+
+        fields.push({
+          key: key,
+          label: label,
+          description: f.description,
+          type: f.type,
+          required: f.required,
+          placeholder: f.placeholder,
+          defaultValue: f.defaultValue,
+          multiple: f.multiple,
+          allowCustom: f.allowCustom,
+          options: normalizedOptions
+        });
+      }
+    }
+
+    const title: string = (typeof raw.title === 'string' && raw.title.trim().length > 0)
+      ? raw.title.trim()
+      : '需要您确认或填写';
+
+    return {
+      id: id,
+      sessionID: sessionId,
+      title: title,
+      description: raw.description,
+      metadata: raw.metadata,
+      fields: fields,
+      time: raw.time
+    };
   }
 
   private static extractRawPermissionFromProps(props?: SseWirePropertiesDto): RawPermissionRequestDto | undefined {

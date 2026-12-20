@@ -63,11 +63,13 @@ export interface SessionCursorDto {
 }
 
 /**
- * 会话时间戳信息
+ * 会话时间戳信息（v2 额外提供 busy / idle 时间戳维护会话运行态）
  */
 export interface SessionTimeDto {
   created: number;
   updated: number;
+  busy?: number;
+  idle?: number;
   compacting?: number;
   archived?: number;
 }
@@ -214,16 +216,54 @@ export interface ToolTimeDto {
 }
 
 /**
+ * OpenCode v2 工具输出分片项（state.content[] / session.tool.success content[]）
+ */
+export interface ToolOutputContentDto {
+  type: string;
+  text?: string;
+}
+
+/**
+ * OpenCode v2 工具文件变更摘要（state.metadata.files[]）
+ */
+export interface ToolFileSummaryDto {
+  path?: string;
+  file?: string;
+  patch?: string;
+  diff?: string;
+  additions?: number;
+  deletions?: number;
+  status?: FileDiffStatus;
+}
+
+/**
+ * OpenCode v2 工具执行元数据摘要
+ */
+export interface ToolMetadataDto {
+  exit?: number;
+  truncated?: boolean;
+  files?: ToolFileSummaryDto[];
+  output?: string;
+  title?: string;
+  command?: string;
+  path?: string;
+}
+
+/**
  * 工具执行状态 DTO
  */
 export interface ToolStateDto {
   status: ToolRunStatus;
   input?: Record<string, Object>;
   raw?: string;
+  content?: ToolOutputContentDto[];
   output?: string;
   title?: string;
   error?: string;
   metadata?: Record<string, Object>;
+  exitCode?: number;
+  truncated?: boolean;
+  files?: ToolFileSummaryDto[];
   time?: ToolTimeDto;
 }
 
@@ -244,8 +284,10 @@ export interface MessagePartDto {
   sessionID: string;
   messageID: string;
   type: string;
+  ordinal?: number;
   text?: string;
   tool?: string;
+  name?: string;
   callID?: string;
   state?: ToolStateDto;
   files?: string[];
@@ -253,6 +295,29 @@ export interface MessagePartDto {
   reason?: string;
   snapshot?: string;
   time?: PartTimeDto;
+}
+
+/**
+ * OpenCode v2 助手消息 content[] 原始分片结构
+ */
+export interface RawAssistantContentItemDto {
+  id?: string;
+  callID?: string;
+  type?: string;
+  ordinal?: number;
+  text?: string;
+  name?: string;
+  tool?: string;
+  state?: ToolStateDto;
+  time?: PartTimeDto;
+}
+
+/**
+ * OpenCode v2 用户消息 metadata 结构
+ */
+export interface RawUserMessageMetadataDto {
+  displayText?: string;
+  inboxID?: string;
 }
 
 /**
@@ -264,7 +329,17 @@ export interface SessionMessageEnvelopeDto {
 }
 
 /**
- * API-05 服务端兼容解析结构（兼容 { info, parts } 与扁平消息变体）
+ * API-05: GET /api/session/:id/message 解析后的分页/元信息结果
+ */
+export interface SessionMessagesResultDto {
+  messages: SessionMessageEnvelopeDto[];
+  cursor?: SessionCursorDto;
+  endedWithIdle: boolean;
+  latestIdleOutcome?: string;
+}
+
+/**
+ * API-05 服务端兼容解析结构（兼容 v2 扁平 { type: 'user'|'assistant'|'idle', text, content[] } 与旧版 { info, parts }）
  */
 export interface RawSessionMessageItemDto {
   info?: MessageInfoDto;
@@ -272,12 +347,42 @@ export interface RawSessionMessageItemDto {
   id?: string;
   sessionID?: string;
   role?: MessageRole;
+  type?: string;
+  text?: string;
+  content?: RawAssistantContentItemDto[];
+  metadata?: RawUserMessageMetadataDto;
+  outcome?: string;
+  inboxID?: string;
   time?: MessageTimeDto;
   parentID?: string;
   modelID?: string;
   providerID?: string;
   agent?: string;
   error?: MessageErrorDto;
+}
+
+/**
+ * API-05: GET /api/session/:id/message 分页包裹响应体
+ */
+export interface SessionMessageListPageDto {
+  data?: RawSessionMessageItemDto[];
+  cursor?: SessionCursorDto;
+}
+
+/**
+ * API-06 v2: POST /api/session/:id/prompt 扁平请求体
+ */
+export interface PromptV2RequestDto {
+  text: string;
+  id: string;
+  agent?: string;
+  model?: PromptModelSpecDto;
+}
+
+/**
+ * API-07 v2: POST /api/session/:id/interrupt?resume=true 空 JSON 请求体
+ */
+export interface SessionInterruptRequestDto {
 }
 
 /**
@@ -394,6 +499,116 @@ export interface PermissionReplyRequestDto {
 }
 
 /**
+ * OpenCode v2 交互表单选项 DTO（form.created -> fields[].options[]）
+ */
+export interface FormFieldOptionDto {
+  label: string;
+  value: string;
+  description?: string;
+}
+
+/**
+ * OpenCode v2 交互表单字段 DTO
+ */
+export interface FormFieldDto {
+  key: string;
+  label: string;
+  description?: string;
+  type?: string;
+  required?: boolean;
+  placeholder?: string;
+  defaultValue?: string;
+  multiple?: boolean;
+  allowCustom?: boolean;
+  options?: FormFieldOptionDto[];
+}
+
+/**
+ * OpenCode v2 交互表单原始字段线格式（兼容 key/name/id、label/title、string/object options）
+ */
+export interface RawFormFieldDto {
+  key?: string;
+  name?: string;
+  id?: string;
+  label?: string;
+  title?: string;
+  description?: string;
+  type?: string;
+  required?: boolean;
+  placeholder?: string;
+  defaultValue?: string;
+  multiple?: boolean;
+  allowCustom?: boolean;
+  options?: Object[];
+}
+
+/**
+ * OpenCode v2 交互表单请求 DTO（SSE form.created）
+ */
+export interface FormRequestDto {
+  id: string;
+  sessionID: string;
+  title: string;
+  description?: string;
+  metadata?: Record<string, Object>;
+  fields: FormFieldDto[];
+  time?: PermissionTimeDto;
+}
+
+/**
+ * OpenCode v2 交互表单原始线格式
+ */
+export interface RawFormRequestDto {
+  id?: string;
+  formID?: string;
+  sessionID?: string;
+  title?: string;
+  description?: string;
+  metadata?: Record<string, Object>;
+  fields?: RawFormFieldDto[];
+  time?: PermissionTimeDto;
+}
+
+/**
+ * OpenCode v2 交互表单回复请求体（POST /api/session/:sessionID/form/:formID/reply）
+ */
+export interface FormReplyRequestDto {
+  answer: Record<string, string>;
+}
+
+/**
+ * OpenCode v2 SSE durable 游标元数据
+ */
+export interface SseDurableMetaDto {
+  aggregateID?: string;
+  seq?: number;
+  version?: number;
+}
+
+/**
+ * OpenCode v2 session.inbox.enqueued 载荷项
+ */
+export interface SseInboxItemPayloadDto {
+  text?: string;
+}
+
+export interface SseInboxItemDto {
+  id?: string;
+  sessionID?: string;
+  payload?: SseInboxItemPayloadDto;
+}
+
+/**
+ * OpenCode v2 session.step.* 模型对象兼容格式
+ */
+export interface SseStepModelDto {
+  providerID?: string;
+  modelID?: string;
+  id?: string;
+  name?: string;
+}
+
+/**
  * 扫码配对 JSON 载荷 DTO（opencode pair）
  */
 export interface PairingQrPayloadDto {
@@ -421,7 +636,10 @@ export interface SseWirePropertiesDto {
   // 通用与会话标识
   sessionID?: string;
   messageID?: string;
+  assistantMessageID?: string;
   partID?: string;
+  ordinal?: number;
+  index?: number;
 
   // message.updated / session.created / session.updated / session.deleted
   info?: Object;
@@ -429,16 +647,31 @@ export interface SseWirePropertiesDto {
   location?: SessionLocationDto;
   directory?: string;
 
-  // message.part.delta
+  // session.inbox.enqueued
+  inboxID?: string;
+  item?: SseInboxItemDto;
+
+  // session.step.started / session.step.ended / session.execution.*
+  agent?: string;
+  model?: string | SseStepModelDto;
+  finish?: string;
+  reason?: string;
+  outcome?: string;
+
+  // message.part.delta / session.reasoning.delta / session.text.delta
   field?: string;
   delta?: string;
 
-  // message.part.updated（兼容嵌套 part 与扁平 part 字段）
+  // message.part.updated / session.tool.*（兼容嵌套 part 与扁平字段）
   part?: MessagePartDto;
   text?: string;
+  name?: string;
   tool?: Object | string;
   callID?: string;
   state?: ToolStateDto;
+  input?: Record<string, Object>;
+  content?: ToolOutputContentDto[];
+  output?: string;
 
   // session.status
   status?: SessionStatusDto;
@@ -446,8 +679,15 @@ export interface SseWirePropertiesDto {
   // session.diff
   diff?: FileDiffDto[];
 
-  // session.error
-  error?: MessageErrorDto;
+  // session.error / session.tool.error
+  error?: MessageErrorDto | string;
+
+  // form.created / form.replied
+  form?: RawFormRequestDto;
+  formID?: string;
+  answer?: Record<string, string>;
+  fields?: RawFormFieldDto[];
+  description?: string;
 
   // permission.asked（扁平属性兼容）
   id?: string;
@@ -479,13 +719,16 @@ export interface SseDirectPayloadDto extends SseWirePropertiesDto {
 
 /**
  * SSE 顶层兼容包裹格式：
- * - /api/event 实测格式: { id, type, data }
+ * - /api/event v2 实测格式: { id, created, type, location?, data, durable? }
  * - 旧版 /event 格式: { type, properties }
  * - /api/global/event 格式: { directory, payload: { type, data | properties } }
  */
 export interface SseWireEnvelopeDto {
   id?: string;
+  created?: number;
   type?: string;
+  location?: SessionLocationDto;
+  durable?: SseDurableMetaDto;
   data?: SseWirePropertiesDto;
   properties?: SseWirePropertiesDto;
   directory?: string;

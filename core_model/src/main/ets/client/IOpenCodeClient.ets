@@ -1,6 +1,7 @@
 import {
   CreateSessionRequestDto,
   FileDiffDto,
+  FormRequestDto,
   HealthCheckResult,
   MessageErrorDto,
   MessageInfoDto,
@@ -25,7 +26,7 @@ export type SseConnectionState =
   | 'FATAL_AUTH_ERROR';
 
 /**
- * 归一化 SSE 事件类型枚举值
+ * 归一化 SSE 事件类型枚举值（完整覆盖 OpenCode v2 实测事件并保留旧版兼容）
  */
 export type NormalizedSseEventKind =
   | 'server.connected'
@@ -35,6 +36,18 @@ export type NormalizedSseEventKind =
   | 'session.status'
   | 'session.diff'
   | 'session.error'
+  | 'session.inbox.enqueued'
+  | 'session.step.started'
+  | 'session.step.ended'
+  | 'session.reasoning.started'
+  | 'session.reasoning.delta'
+  | 'session.reasoning.ended'
+  | 'session.text.started'
+  | 'session.text.delta'
+  | 'session.text.ended'
+  | 'session.tool.updated'
+  | 'form.created'
+  | 'form.replied'
   | 'message.updated'
   | 'message.removed'
   | 'message.text.delta'
@@ -45,15 +58,25 @@ export type NormalizedSseEventKind =
   | 'raw.unknown';
 
 /**
+ * OpenCode v2 工具生命周期阶段标识
+ */
+export type ToolLifecyclePhase =
+  | 'input_started'
+  | 'called'
+  | 'progress'
+  | 'success'
+  | 'error';
+
+/**
  * 文本增量通道来源标识
- * - delta: 来自服务端 message.part.delta 主通道
+ * - delta: 来自服务端 session.*.delta / message.part.delta 主通道
  * - updated_diff: 来自 message.part.updated 全量文本长度差分兜底通道
  */
 export type TextDeltaChannelSource = 'delta' | 'updated_diff';
 
 /**
  * 统一归一化后的 OpenCode 实时事件模型
- * 屏蔽 /event 与 /global/event 包裹差异及新旧版本字段差异
+ * 屏蔽 /api/event、/event 与 /global/event 包裹差异及 v2 / 旧版字段差异
  */
 export interface NormalizedSseEvent {
   kind: NormalizedSseEventKind;
@@ -63,12 +86,23 @@ export interface NormalizedSseEvent {
   sessionId?: string;
   messageId?: string;
   partId?: string;
+  partOrdinal?: number;
 
   // session.updated / session.deleted
   session?: SessionDto;
 
-  // session.status
+  // session.status / session.execution.*
   sessionStatus?: SessionStatusDto;
+  executionOutcome?: string;
+
+  // session.inbox.enqueued
+  inboxId?: string;
+  inboxText?: string;
+
+  // session.step.started / session.step.ended
+  agent?: string;
+  model?: string;
+  finish?: string;
 
   // session.diff
   diffs?: FileDiffDto[];
@@ -79,13 +113,22 @@ export interface NormalizedSseEvent {
   // message.updated
   messageInfo?: MessageInfoDto;
 
-  // message.text.delta
+  // session.reasoning.* / session.text.* / message.text.delta
   field?: string;
   deltaText?: string;
+  finalText?: string;
   deltaSource?: TextDeltaChannelSource;
 
-  // message.part.updated
+  // session.tool.updated / message.part.updated
   part?: MessagePartDto;
+  toolLifecyclePhase?: ToolLifecyclePhase;
+  toolCallId?: string;
+  toolName?: string;
+
+  // form.created / form.replied
+  formRequest?: FormRequestDto;
+  formId?: string;
+  formAnswer?: Record<string, string>;
 
   // permission.asked
   permissionRequest?: PermissionRequestDto;
@@ -179,9 +222,14 @@ export interface IOpenCodeClient {
   listPendingPermissions(): Promise<PermissionRequestDto[]>;
 
   /**
-   * API-10: POST /permission/:requestID/reply 提交权限审批决策
+   * API-10: POST /permission/:requestID/reply 提交权限审批决策（旧版兼容）
    */
   replyPermission(requestId: string, reply: PermissionDecision, message?: string): Promise<void>;
+
+  /**
+   * API-10 v2: POST /session/:sessionID/form/:formID/reply 提交交互表单回复
+   */
+  replyForm(sessionId: string, formId: string, answer: Record<string, string>): Promise<void>;
 
   /**
    * 启动 SSE 实时事件监听（自动重连与对账回调）
