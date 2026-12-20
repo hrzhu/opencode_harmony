@@ -13,6 +13,9 @@ import {
   MessageInfoDto,
   MessagePartDto,
   MessageRole,
+  ModelInfoDto,
+  ModelLimitDto,
+  ModelListResponseDto,
   NormalizedSseEvent,
   OpenCodeEventListener,
   PermissionDecision,
@@ -26,9 +29,11 @@ import {
   RawAssistantContentItemDto,
   RawFormFieldDto,
   RawFormRequestDto,
+  RawModelInfoDto,
   RawPermissionRequestDto,
   RawSessionMessageItemDto,
   RawSseFrame,
+  SelectSessionModelRequestDto,
   SessionCursorDto,
   SessionDto,
   SessionInterruptRequestDto,
@@ -85,6 +90,19 @@ interface RawOptionObjectDto {
   description?: string;
 }
 
+interface RawVariantObjectDto {
+  id?: string;
+  name?: string;
+  value?: string;
+}
+
+interface ExtractedModelIdentity {
+  modelId?: string;
+  providerId?: string;
+  modelName?: string;
+  displayLabel?: string;
+}
+
 interface IndexedRawMessageItem {
   item: RawSessionMessageItemDto;
   createdAt: number;
@@ -108,7 +126,6 @@ const SILENT_EXACT_SSE_EVENTS: string[] = [
   'experimental.job.updated',
   'session.usage.updated',
   'session.viewed',
-  'session.model.selected',
   'session.instructions.updated',
   'session.inbox.delivered',
   'session.step.first-token',
@@ -789,6 +806,78 @@ export class LanOpenCodeClient implements IOpenCodeClient {
     await this.executePostVoid(`/session/${encodedSid}/form/${encodedFid}/reply`, payload);
   }
 
+  /**
+   * API-12 (OpenCode v2): GET /api/model 拉取当前工作区可用模型列表
+   * - 有 workspaceDirectory 时附加 ?location[directory]=<encodeURIComponent(dir)>，无目录时不强传
+   * - 兼容 data[] 包裹与裸数组，过滤 enabled === false
+   */
+  public async listModels(workspaceDirectory?: string): Promise<ModelInfoDto[]> {
+    const trimmedInput: string = workspaceDirectory !== undefined ? workspaceDirectory.trim() : '';
+    const effectiveDir: string | undefined = trimmedInput.length > 0 ? trimmedInput : this.restClient.getDirectory();
+    const path: string = LanOpenCodeClient.buildListModelsPath(effectiveDir);
+    const rawPayload: Object = await this.executeGetJson<Object>(path);
+    return LanOpenCodeClient.normalizeModelCollection(rawPayload);
+  }
+
+  /**
+   * API-13 (OpenCode v2): POST /api/session/:sessionID/model 切换当前会话模型
+   * 请求体严格对齐：{"model": {"id": "<model.id>", "providerID": "<model.providerID>"}}
+   */
+  public async selectSessionModel(sessionId: string, modelId: string, providerId: string): Promise<void> {
+    const encodedSid: string = encodeURIComponent(sessionId);
+    const payload: SelectSessionModelRequestDto = {
+      model: {
+        id: modelId,
+        providerID: providerId
+      }
+    };
+    await this.executePostVoid(`/session/${encodedSid}/model`, payload);
+  }
+
+  /**
+   * 构造 GET /model 请求路径（纯函数，供单测校验有无 workspaceDirectory 两种场景）
+   */
+  public static buildListModelsPath(workspaceDirectory?: string): string {
+    if (workspaceDirectory !== undefined && workspaceDirectory.trim().length > 0) {
+      return `/model?location[directory]=${encodeURIComponent(workspaceDirectory.trim())}`;
+    }
+    return '/model';
+  }
+
+  /**
+   * 纯函数解析 GET /api/model 响应 JSON 文本（供单测与上层复用）
+   */
+  public static parseModelListJson(jsonText: string): ModelInfoDto[] {
+    const parsed: Object = JSON.parse(jsonText) as Object;
+    return LanOpenCodeClient.normalizeModelCollection(parsed);
+  }
+
+  /**
+   * 纯函数归一化可用模型集合：兼容 data[] / models[] 包裹与裸数组，仅保留 enabled !== false
+   */
+  public static normalizeModelCollection(rawPayload: Object): ModelInfoDto[] {
+    let rawList: RawModelInfoDto[] = [];
+    if (Array.isArray(rawPayload)) {
+      rawList = rawPayload as RawModelInfoDto[];
+    } else {
+      const wrapper: ModelListResponseDto = rawPayload as ModelListResponseDto;
+      if (wrapper.data !== undefined && Array.isArray(wrapper.data)) {
+        rawList = wrapper.data;
+      } else if (wrapper.models !== undefined && Array.isArray(wrapper.models)) {
+        rawList = wrapper.models;
+      }
+    }
+
+    const result: ModelInfoDto[] = [];
+    for (let i: number = 0; i < rawList.length; i++) {
+      const normalized: ModelInfoDto | undefined = LanOpenCodeClient.normalizeModelItem(rawList[i]);
+      if (normalized !== undefined) {
+        result.push(normalized);
+      }
+    }
+    return result;
+  }
+
   public connectSse(listener: OpenCodeEventListener): void {
     this.activeListener = listener;
     this.sseManager.connect();
@@ -975,9 +1064,27 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       return out;
     }
 
-    // 4. OpenCode v2: session.step.started / session.step.ended
+    // 4. OpenCode v2: session.model.selected（多端切换模型实时同步）
+    if (rawType === 'session.model.selected') {
+      const modelIdentity: ExtractedModelIdentity = LanOpenCodeClient.extractModelIdentity(props);
+      out.push({
+        kind: 'session.model.selected',
+        rawType: rawType,
+        directory: directory,
+        lastEventId: effectiveEventId,
+        sessionId: props?.sessionID,
+        model: modelIdentity.displayLabel,
+        modelId: modelIdentity.modelId,
+        providerId: modelIdentity.providerId,
+        modelName: modelIdentity.modelName
+      });
+      return out;
+    }
+
+    // 5. OpenCode v2: session.step.started / session.step.ended
     if (rawType === 'session.step.started' || rawType === 'session.step.ended') {
       const messageId: string | undefined = props?.assistantMessageID ?? props?.messageID;
+      const modelIdentity: ExtractedModelIdentity = LanOpenCodeClient.extractModelIdentity(props);
       out.push({
         kind: rawType === 'session.step.started' ? 'session.step.started' : 'session.step.ended',
         rawType: rawType,
@@ -987,6 +1094,9 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         messageId: messageId,
         agent: props?.agent,
         model: LanOpenCodeClient.extractStepModelName(props?.model),
+        modelId: modelIdentity.modelId,
+        providerId: modelIdentity.providerId,
+        modelName: modelIdentity.modelName,
         finish: props?.finish ?? props?.reason
       });
       return out;
@@ -1710,7 +1820,8 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       time: safeTime,
       summary: raw.summary,
       share: raw.share,
-      revert: raw.revert
+      revert: raw.revert,
+      model: raw.model
     };
   }
 
@@ -2101,6 +2212,157 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       }
     }
     return textChunks.join('\n');
+  }
+
+  private static normalizeModelItem(raw?: RawModelInfoDto): ModelInfoDto | undefined {
+    if (raw === undefined || raw.enabled === false) {
+      return undefined;
+    }
+
+    const rawId: string = typeof raw.id === 'string' ? raw.id.trim() : '';
+    const rawModelId: string = typeof raw.modelID === 'string' ? raw.modelID.trim() : '';
+    const resolvedId: string = rawId.length > 0 ? rawId : rawModelId;
+    if (resolvedId.length === 0) {
+      return undefined;
+    }
+
+    const resolvedModelId: string = rawModelId.length > 0 ? rawModelId : resolvedId;
+    const resolvedProviderId: string = typeof raw.providerID === 'string' ? raw.providerID.trim() : '';
+    const rawName: string = typeof raw.name === 'string' ? raw.name.trim() : '';
+    const resolvedName: string = rawName.length > 0 ? rawName : resolvedModelId;
+    const resolvedStatus: string | undefined =
+      (typeof raw.status === 'string' && raw.status.trim().length > 0) ? raw.status.trim() : undefined;
+
+    let normalizedLimit: ModelLimitDto | undefined = undefined;
+    if (raw.limit !== undefined && typeof raw.limit === 'object') {
+      const hasContext: boolean = typeof raw.limit.context === 'number' && raw.limit.context > 0;
+      const hasOutput: boolean = typeof raw.limit.output === 'number' && raw.limit.output > 0;
+      const hasInput: boolean = typeof raw.limit.input === 'number' && raw.limit.input > 0;
+      if (hasContext || hasOutput || hasInput) {
+        normalizedLimit = {
+          context: hasContext ? raw.limit.context : undefined,
+          output: hasOutput ? raw.limit.output : undefined,
+          input: hasInput ? raw.limit.input : undefined
+        };
+      }
+    }
+
+    const normalizedVariants: string[] | undefined = LanOpenCodeClient.normalizeModelVariants(raw.variants);
+
+    return {
+      id: resolvedId,
+      modelID: resolvedModelId,
+      providerID: resolvedProviderId,
+      name: resolvedName,
+      enabled: true,
+      status: resolvedStatus,
+      limit: normalizedLimit,
+      variants: normalizedVariants
+    };
+  }
+
+  private static normalizeModelVariants(rawVariants?: Object): string[] | undefined {
+    if (rawVariants === undefined || rawVariants === null) {
+      return undefined;
+    }
+
+    const out: string[] = [];
+    if (Array.isArray(rawVariants)) {
+      const arr: Object[] = rawVariants as Object[];
+      for (let i: number = 0; i < arr.length; i++) {
+        const entry: Object = arr[i];
+        if (typeof entry === 'string') {
+          const trimmed: string = entry.trim();
+          if (trimmed.length > 0 && out.indexOf(trimmed) < 0) {
+            out.push(trimmed);
+          }
+        } else if (entry !== undefined && entry !== null && typeof entry === 'object') {
+          const obj: RawVariantObjectDto = entry as RawVariantObjectDto;
+          const label: string = (obj.id ?? obj.name ?? obj.value ?? '').trim();
+          if (label.length > 0 && out.indexOf(label) < 0) {
+            out.push(label);
+          }
+        }
+      }
+      return out.length > 0 ? out : undefined;
+    }
+
+    if (typeof rawVariants === 'object') {
+      const keys: string[] = Object.keys(rawVariants);
+      for (let i: number = 0; i < keys.length; i++) {
+        const k: string = keys[i].trim();
+        if (k.length > 0 && out.indexOf(k) < 0) {
+          out.push(k);
+        }
+      }
+      return out.length > 0 ? out : undefined;
+    }
+
+    return undefined;
+  }
+
+  private static extractModelIdentity(props?: SseWirePropertiesDto): ExtractedModelIdentity {
+    if (props === undefined) {
+      return {};
+    }
+
+    let modelId: string | undefined = undefined;
+    let providerId: string | undefined = undefined;
+    let modelName: string | undefined = undefined;
+
+    if (props.model !== undefined) {
+      if (typeof props.model === 'string') {
+        const trimmed: string = props.model.trim();
+        if (trimmed.length > 0) {
+          const slashIdx: number = trimmed.indexOf('/');
+          if (slashIdx > 0 && slashIdx < trimmed.length - 1) {
+            providerId = trimmed.slice(0, slashIdx).trim();
+            modelId = trimmed.slice(slashIdx + 1).trim();
+          } else {
+            modelId = trimmed;
+          }
+        }
+      } else {
+        const modelObj: SseStepModelDto = props.model as SseStepModelDto;
+        if (typeof modelObj.id === 'string' && modelObj.id.trim().length > 0) {
+          modelId = modelObj.id.trim();
+        } else if (typeof modelObj.modelID === 'string' && modelObj.modelID.trim().length > 0) {
+          modelId = modelObj.modelID.trim();
+        }
+        if (typeof modelObj.providerID === 'string' && modelObj.providerID.trim().length > 0) {
+          providerId = modelObj.providerID.trim();
+        }
+        if (typeof modelObj.name === 'string' && modelObj.name.trim().length > 0) {
+          modelName = modelObj.name.trim();
+        }
+      }
+    }
+
+    if (modelId === undefined && typeof props.modelID === 'string' && props.modelID.trim().length > 0) {
+      modelId = props.modelID.trim();
+    }
+    if (providerId === undefined && typeof props.providerID === 'string' && props.providerID.trim().length > 0) {
+      providerId = props.providerID.trim();
+    }
+    if (modelName === undefined && typeof props.name === 'string' && props.name.trim().length > 0) {
+      modelName = props.name.trim();
+    }
+
+    let displayLabel: string | undefined = modelName;
+    if (displayLabel === undefined) {
+      if (providerId !== undefined && modelId !== undefined) {
+        displayLabel = `${providerId}/${modelId}`;
+      } else {
+        displayLabel = modelId;
+      }
+    }
+
+    return {
+      modelId: modelId,
+      providerId: providerId,
+      modelName: modelName,
+      displayLabel: displayLabel
+    };
   }
 
   private static extractStepModelName(model?: string | SseStepModelDto): string | undefined {

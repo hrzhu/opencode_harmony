@@ -102,6 +102,16 @@ export interface SessionRevertDto {
 }
 
 /**
+ * 会话模型轻量引用（SessionDto.model 兼容字段）
+ */
+export interface SessionModelRefDto {
+  id?: string;
+  modelID?: string;
+  providerID?: string;
+  name?: string;
+}
+
+/**
  * API-02 / API-03: 会话实体 DTO（GET /api/session, POST /api/session）
  */
 export interface SessionDto {
@@ -116,6 +126,7 @@ export interface SessionDto {
   summary?: SessionSummaryDto;
   share?: SessionShareDto;
   revert?: SessionRevertDto;
+  model?: SessionModelRefDto;
 }
 
 /**
@@ -581,6 +592,66 @@ export interface RawFormRequestDto {
 }
 
 /**
+ * OpenCode v2 模型上下文与输出上限元数据（GET /api/model -> limit）
+ */
+export interface ModelLimitDto {
+  context?: number;
+  output?: number;
+  input?: number;
+}
+
+/**
+ * API-12: OpenCode v2 可用模型项归一化 DTO（GET /api/model）
+ */
+export interface ModelInfoDto {
+  id: string;
+  modelID: string;
+  providerID: string;
+  name: string;
+  enabled: boolean;
+  status?: string;
+  limit?: ModelLimitDto;
+  variants?: string[];
+}
+
+/**
+ * API-12: GET /api/model 原始模型项线格式
+ */
+export interface RawModelInfoDto {
+  id?: string;
+  modelID?: string;
+  providerID?: string;
+  name?: string;
+  enabled?: boolean;
+  status?: string;
+  limit?: ModelLimitDto;
+  variants?: Object;
+}
+
+/**
+ * API-12: GET /api/model 包裹响应体（兼容 data[] / models[]）
+ */
+export interface ModelListResponseDto {
+  data?: RawModelInfoDto[];
+  models?: RawModelInfoDto[];
+}
+
+/**
+ * API-13: POST /api/session/:sessionID/model 请求体 model 字段
+ */
+export interface SelectSessionModelPayloadDto {
+  id: string;
+  providerID: string;
+}
+
+/**
+ * API-13: POST /api/session/:sessionID/model 请求体
+ */
+export interface SelectSessionModelRequestDto {
+  model: SelectSessionModelPayloadDto;
+}
+
+/**
  * OpenCode v2 交互表单回复请求体（POST /api/session/:sessionID/form/:formID/reply）
  */
 export interface FormReplyRequestDto {
@@ -662,9 +733,11 @@ export interface SseWirePropertiesDto {
   inboxID?: string;
   item?: SseInboxItemDto;
 
-  // session.step.started / session.step.ended / session.execution.*
+  // session.step.started / session.step.ended / session.execution.* / session.model.selected
   agent?: string;
   model?: string | SseStepModelDto;
+  modelID?: string;
+  providerID?: string;
   finish?: string;
   reason?: string;
   outcome?: string;

@@ -6,6 +6,7 @@ import {
   MessageErrorDto,
   MessageInfoDto,
   MessagePartDto,
+  ModelInfoDto,
   PermissionDecision,
   PermissionRequestDto,
   PromptAsyncOptionsDto,
@@ -37,6 +38,7 @@ export type NormalizedSseEventKind =
   | 'session.diff'
   | 'session.error'
   | 'session.inbox.enqueued'
+  | 'session.model.selected'
   | 'session.step.started'
   | 'session.step.ended'
   | 'session.reasoning.started'
@@ -99,9 +101,12 @@ export interface NormalizedSseEvent {
   inboxId?: string;
   inboxText?: string;
 
-  // session.step.started / session.step.ended
+  // session.step.started / session.step.ended / session.model.selected
   agent?: string;
   model?: string;
+  modelId?: string;
+  providerId?: string;
+  modelName?: string;
   finish?: string;
 
   // session.diff
@@ -230,6 +235,16 @@ export interface IOpenCodeClient {
    * API-10 v2: POST /session/:sessionID/form/:formID/reply 提交交互表单回复
    */
   replyForm(sessionId: string, formId: string, answer: Record<string, string>): Promise<void>;
+
+  /**
+   * API-12: GET /model 拉取当前工作区可用模型列表（过滤 enabled === false）
+   */
+  listModels(workspaceDirectory?: string): Promise<ModelInfoDto[]>;
+
+  /**
+   * API-13: POST /session/:sessionID/model 切换当前会话模型
+   */
+  selectSessionModel(sessionId: string, modelId: string, providerId: string): Promise<void>;
 
   /**
    * 启动 SSE 实时事件监听（自动重连与对账回调）
