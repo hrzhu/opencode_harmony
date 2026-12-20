@@ -3,7 +3,6 @@ import {
   PairingQrScanner,
   PairingScanOutcome
 } from '../main/ets/feature_pair/scan/PairingQrScanner';
-import { LanMdnsDiscoverer } from '../main/ets/feature_pair/discovery/LanMdnsDiscoverer';
 import { ServerProfileStore } from '../main/ets/storage/ServerProfileStore';
 import { AppSessionHost } from '../main/ets/app/AppSessionHost';
 import { ServerCredential, SessionDto } from 'core_model';
@@ -101,31 +100,12 @@ export default function pairingQrScannerTest(): void {
       expect(PairingQrScanner.parsePayload('ftp://192.168.1.10:4096').status).assertEqual('invalid_payload');
     });
 
-    it('verifies_deterministic_server_id_and_mdns_helpers', 0, () => {
+    it('verifies_deterministic_server_id_generation', 0, () => {
       const idA: string = ServerProfileStore.deriveDeterministicServerId('http://192.168.1.20:4096');
       const idB: string = ServerProfileStore.deriveDeterministicServerId('http://192.168.1.20:4096');
       const idC: string = ServerProfileStore.deriveDeterministicServerId('http://192.168.1.21:4096');
       expect(idA).assertEqual(idB);
       expect(idA === idC).assertFalse();
-
-      expect(LanMdnsDiscoverer.isOpenCodeServiceName('OpenCode-Workstation')).assertTrue();
-      expect(LanMdnsDiscoverer.isOpenCodeServiceName('HP-LaserJet-Printer')).assertFalse();
-
-      const validMdnsUrl: string | undefined = LanMdnsDiscoverer.buildSafeCandidateUrl({
-        serviceType: '_http._tcp',
-        serviceName: 'opencode-mac',
-        port: 4096,
-        host: { address: '192.168.10.15' }
-      });
-      expect(validMdnsUrl).assertEqual('http://192.168.10.15:4096');
-
-      const blockedPublicMdns: string | undefined = LanMdnsDiscoverer.buildSafeCandidateUrl({
-        serviceType: '_http._tcp',
-        serviceName: 'opencode-wan',
-        port: 4096,
-        host: { address: '1.1.1.1' }
-      });
-      expect(blockedPublicMdns === undefined).assertTrue();
     });
 
     it('parses_pairing_exchange_session_token_with_basic_and_bearer_fallback', 0, () => {

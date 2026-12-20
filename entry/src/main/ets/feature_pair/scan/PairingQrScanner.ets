@@ -91,7 +91,7 @@ export class PairingQrScanner {
       return {
         status: 'scan_error',
         candidateBaseUrls: [],
-        userMessage: `启动扫码失败（错误码 ${bizErr.code}），请改用局域网自动发现或手动输入地址。`
+        userMessage: `启动扫码失败（错误码 ${bizErr.code}），请展开下方表单手动输入局域网地址。`
       };
     }
   }

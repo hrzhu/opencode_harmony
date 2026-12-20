@@ -4,7 +4,7 @@
 
 > \*\*应用名称\*\*：Opencode Remote（桌面图标名与系统应用名统一）
 
-> \*\*文档状态\*\*：v1.0.5 联调同步稿（面向 Antigravity AI 编码执行）
+> \*\*文档状态\*\*：v1.0.6 联调同步稿（面向 Antigravity AI 编码执行）
 
 > \*\*移植参考\*\*：`https://github.com/anomalyco/opencode-mobile/tree/android/v0.9.9`
 
@@ -134,7 +134,7 @@ Model: Claude-Sonnet-4.5
 
 
 
-\*\*Opencode Remote\*\* 是开源自托管开发工具 OpenCode（`opencode serve` / `opencode pair`）的鸿蒙原生局域网移动端客户端。用户在电脑端局域网内运行 OpenCode 服务端后，可通过鸿蒙手机扫码配对、局域网 mDNS 自动发现或手动输入内网地址直连，实现会话管理、流式对话查看、高风险工具权限审批及代码变更 Diff 审查。
+\*\*Opencode Remote\*\* 是开源自托管开发工具 OpenCode（`opencode serve` / `opencode pair`）的鸿蒙原生局域网移动端客户端。用户在电脑端局域网内运行 OpenCode 服务端后，可通过鸿蒙手机扫码配对或手动输入内网地址直连，实现会话管理、流式对话查看、高风险工具权限审批及代码变更 Diff 审查。
 
 
 
@@ -146,7 +146,7 @@ v1 严格限定为\*\*纯局域网客户端\*\*，从架构层守住以下约束
 
 
 
-1\. \*\*私网地址强白名单（`LanAddressGuard`）\*\*：应用内所有网络入口（二维码解析、手动输入、mDNS 解析、并发探测、REST 与 SSE 客户端）均必须通过 `LanAddressGuard` 校验，\*\*仅放行私有局域网与本地地址\*\*：
+1\. \*\*私网地址强白名单（`LanAddressGuard`）\*\*：应用内所有网络入口（二维码解析、手动输入、并发探测、REST 与 SSE 客户端）均必须通过 `LanAddressGuard` 校验，\*\*仅放行私有局域网与本地地址\*\*：
 
 &#x20;  \* IPv4：`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`127.0.0.0/8`（扫码场景若仅包含回环地址 `127.0.0.1`/`localhost`，需拦截并提示电脑端改监听 `0.0.0.0`）
 
@@ -170,7 +170,7 @@ v1 严格限定为\*\*纯局域网客户端\*\*，从架构层守住以下约束
 
 | :--- | :--- | :--- |
 
-| \*\*连接与发现\*\* | Scan Kit 扫码配对、mDNS 局域网发现、多网卡私网并发探测、手动输入、HTTP Basic Auth / 配对令牌存储、多主机档案管理 | 公网隧道（`--remote`）、中继推送（`relay/`）、多服务器同时保活 |
+| \*\*连接与配对\*\* | Scan Kit 扫码配对、多网卡私网并发探测、手动输入、HTTP Basic Auth / 配对令牌存储、多主机档案管理 | 公网隧道（`--remote`）、中继推送（`relay/`）、多服务器同时保活 |
 
 | \*\*会话与对话\*\* | 会话列表与新建、异步发送文本与基础 `/` 命令、中断生成、33ms 合帧块级增量 Markdown 渲染、代码块高亮、工具执行状态卡 | `@` 仓库文件模糊补全、图片附件上传、语音对话、消息内嵌浏览器预览 |
 
@@ -200,7 +200,7 @@ v1 严格限定为\*\*纯局域网客户端\*\*，从架构层守住以下约束
 
 &#x20; \* REST \& SSE：`@kit.RemoteCommunicationKit`（RCP）
 
-&#x20; \* mDNS 与网络监听：`@kit.NetworkKit`（`mdns`、`connection`）
+&#x20; \* 网络状态监听与子网亲和度：`@kit.NetworkKit`（`connection`）
 
 &#x20; \* 二维码扫描：`@kit.ScanKit`（`scanBarcode.startScanForResult` 系统默认界面）
 
@@ -314,9 +314,7 @@ OpencodeRemote/
 
 &#x20;           ├── feature\_pair/
 
-&#x20;           │   ├── scan/PairingQrScanner.ets
-
-&#x20;           │   └── discovery/LanMdnsDiscoverer.ets
+&#x20;           │   └── scan/PairingQrScanner.ets
 
 &#x20;           ├── feature\_chat/
 
@@ -356,7 +354,7 @@ OpencodeRemote/
 
 &#x20;               ├── Index.ets               # Navigation 根容器：会话列表 / 未连接引导
 
-&#x20;               ├── ConnectPage.ets         # 扫码 / mDNS / 手动输入 / 已保存主机
+&#x20;               ├── ConnectPage.ets         # 扫码 / 手动输入 / 已保存主机
 
 &#x20;               ├── ChatPage.ets            # 流式对话 + 底部权限审批停靠卡 + 输入栏
 
@@ -380,7 +378,7 @@ OpencodeRemote/
 
 2\. \*\*权限清单（`entry/src/main/module.json5`）\*\*：全应用仅声明 \*\*2 个 `system\_grant` 基础网络权限\*\*，零 `user\_grant` 动态弹窗：
 
-&#x20;  \* `ohos.permission.INTERNET`（局域网 RCP 通信与 mDNS 发现）
+&#x20;  \* `ohos.permission.INTERNET`（局域网 RCP 通信）
 
 &#x20;  \* `ohos.permission.GET\_NETWORK\_INFO`（`connection.createNetConnection()` 断网重连监听与本机 IPv4 子网读取）
 
@@ -492,25 +490,19 @@ OpencodeRemote/
 
 &#x20; \* 识别三类异常并给出明确反馈：用户取消静默返回；仅含 `127.0.0.1`/`localhost` 提示电脑端执行 `opencode service set hostname 0.0.0.0`；含公网地址提示“当前版本仅支持局域网私网连接，已拦截公网地址”。
 
-\* \*\*入口 2：mDNS 局域网自动发现（`LanMdnsDiscoverer`）\*\*
-
-&#x20; \* 仅在 `ConnectPage` 处于前台（`onShown`）时启动监听 `\_http.\_tcp`，离开页面（`onHidden` / `onWillDisappear`）立刻 `stopSearchingMDNS()`。
-
-&#x20; \* 采用“名称含 `opencode` 初筛 -> 串行队列 `mdns.resolveLocalService` -> `LanAddressGuard` 私网校验 -> 静默单点 `/api/session`（校验 `200 + application/json` 或 `401`）验真并展示 RTT（ms）”流程，过滤局域网其他设备。
-
 \* \*\*多网卡并发竞速探测（`LanEndpointProber`）\*\*
 
 &#x20; \* 先用本机 IPv4 子网做亲和度排序：同 `/24` 网段（+100）-> `192.168.\*`（+60）-> `10.\*`（+50）-> `.local`（+30）-> 其他 `172.16–31.\*`（+20）-> IPv6（+5）-> Docker 默认网桥 `172.17.\*`（-20）。
 
 &#x20; \* \*\*只读探测与单次配对严格解耦\*\*：仅对 `GET /api/session` 并发竞速（`connectMs: 1800`、`transferMs: 2500`），首个返回 `200`（且 `Content-Type` 包含 `application/json`，严防 Web SPA `text/html` 误判）或 `401` 的地址胜出并立即取消其余在途请求；确定唯一胜出地址后再单通道提交一次性配对码（防止多网卡双通冲废单次有效的 `code`）。
 
-\* \*\*入口 3：手动输入与 401 鉴权承接\*\*
+\* \*\*入口 2：手动输入与 401 鉴权承接\*\*
 
 &#x20; \* 支持折叠展开手动填写局域网地址、备注名、可选工作区目录及 Basic Auth 用户名/密码（默认用户名 `opencode`）。
 
-&#x20; \* 扫码或点击 mDNS 主机命中 `401` 且本地无已存凭据时，自动回填地址、展开手动表单并提示补输密码；密码落盘后立刻清空组件内存明文。
+&#x20; \* 扫码或一键重连命中 `401` 且本地无可用凭据时，自动回填地址、展开手动表单并提示补输密码；密码落盘后立刻清空组件内存明文。
 
-\* \*\*入口 4：已保存主机档案（`ServerProfileStore`）\*\*
+\* \*\*入口 3：已保存主机档案（`ServerProfileStore`）\*\*
 
 &#x20; \* 基于 `@kit.ArkData` `relationalStore`（`SecurityLevel.S1`）按归一化 `base\_url` 幂等存储，复用同一 `serverId` 防止安全区凭据键分裂。
 
@@ -710,11 +702,11 @@ Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测�
 
 \### Phase 2：状态中枢、持久化与局域网配对闭环（`entry` 连接主干）
 
-\* \*\*交付物\*\*：`EntryAbility`、`AppNavigator`、`ServerProfileStore`、`AppSessionHost`、`PairingQrScanner`、`LanMdnsDiscoverer`、`Index.ets`、`ConnectPage.ets`。
+\* \*\*交付物\*\*：`EntryAbility`、`AppNavigator`、`ServerProfileStore`、`AppSessionHost`、`PairingQrScanner`、`Index.ets`、`ConnectPage.ets`。
 
 \* \*\*验收标准\*\*：
 
-&#x20; \* 完成“扫码配对 / mDNS 发现 / 手动输入 -> 并发探测 -> 401 密码补录 -> AssetStoreKit 落盘 -> 首页展示会话列表 -> 冷启动静默重连”全流程。
+&#x20; \* 完成“扫码配对 / 手动输入 -> 并发探测 -> 401 密码补录 -> AssetStoreKit 落盘 -> 首页展示会话列表 -> 冷启动静默重连”全流程。
 
 &#x20; \* 删除已保存主机后确认 RDB 与 AssetStoreKit 凭据同步清空。
 
@@ -793,4 +785,6 @@ Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测�
 | v1.0.4 | 2026-12-17 | 修复 `opencode pair` 扫码配对命中 HTTP 401 问题：将一次性配对码兑换端点由 `POST` 修正为 OpenCode 标准 `GET /auth/connect/:code`（带 `Accept: application/json`，兼容 `/api/auth/connect/:code` 与 `POST` 兜底），并对兑换返回的 `token`/`sessionToken` 自动按 HTTP Basic Auth（用户名 `opencode`）与 Bearer 双方案验真后落盘 | 4.1、10 / `AppSessionHost.ets`、`ConnectPage.ets`、`PairingQrScanner.test.ets` | Gemini 4 Neon |
 
 | v1.0.5 | 2026-12-20 | 修复点击新建会话触发 `cannot read property slice of undefined`：适配 `POST /api/session` 的 `{ data } / { session } / { info }` 包裹响应并加固 `normalizeSessionDto` 与 `Index.resolveSessionTitle` 空值保护 | 4.1、10 / `LanOpenCodeClient.ets`、`Index.ets`、`PairingQrScanner.test.ets` | Gemini 4 Neon |
+
+| v1.0.6 | 2026-12-20 | 精简移除客户端 mDNS 局域网自动发现模块（新版 OpenCode v2 `opencode serve` 已移除 `--mdns` 广播能力）：删除 `LanMdnsDiscoverer`，`ConnectPage` 聚焦扫码配对、手动输入与已保存主机档案 | 2.1–2.3、3.1–3.3、5.1、8、10 / `ConnectPage.ets`、`Index.ets`、`PairingQrScanner.ets` | Gemini 4 Neon |
 

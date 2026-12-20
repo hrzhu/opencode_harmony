@@ -10,10 +10,6 @@ import {
   ConnectAttemptOutcome
 } from '../app/AppSessionHost';
 import {
-  DiscoveredLanServer,
-  LanMdnsDiscoverer
-} from '../feature_pair/discovery/LanMdnsDiscoverer';
-import {
   PairingQrScanner,
   PairingScanOutcome
 } from '../feature_pair/scan/PairingQrScanner';
@@ -25,19 +21,14 @@ export function ConnectPageBuilder(): void {
 }
 
 /**
- * 局域网连接、扫码配对、mDNS 发现与主机档案管理页（PRD 第 5.1 & 6 节）
+ * 局域网连接、扫码配对、手动输入与主机档案管理页（PRD 第 5.1 & 6 节）
  *
  * - 全量使用 @ComponentV2 + @Local，零 V1 装饰器与零 any
  * - 响应式单栏 + constraintSize({ maxWidth: 560 }) 居中约束，兼容折叠屏展开态
- * - 仅在 onShown 启动 mDNS，onHidden / onWillDisappear 立即 stopSearchingMDNS()
  * - 严守异步状态真实性：探测中锁定动作防连点；命中 401 自动回填地址并展开密码表单；凭据落盘后立即清空内存明文
  */
 @ComponentV2
 export struct ConnectPage {
-  @Local discoveredServers: DiscoveredLanServer[] = [];
-  @Local mdnsSearching: boolean = false;
-  @Local mdnsStatusHint: string = '';
-
   @Local manualExpanded: boolean = false;
   @Local manualUrlInput: string = '';
   @Local manualDisplayNameInput: string = '';
@@ -57,27 +48,12 @@ export struct ConnectPage {
   @Local showTroubleshootingTips: boolean = false;
 
   private navStack: NavPathStack = new NavPathStack();
-  private mdnsDiscoverer: LanMdnsDiscoverer | undefined = undefined;
 
   aboutToAppear(): void {
-    this.mdnsDiscoverer = new LanMdnsDiscoverer({
-      onServersChanged: (servers: DiscoveredLanServer[]): void => {
-        this.discoveredServers = servers;
-      },
-      onSearchStateChanged: (searching: boolean, statusHint?: string): void => {
-        this.mdnsSearching = searching;
-        if (statusHint !== undefined && statusHint.length > 0) {
-          this.mdnsStatusHint = statusHint;
-        } else if (searching) {
-          this.mdnsStatusHint = '';
-        }
-      }
-    });
     appSessionHost.reloadSavedProfiles();
   }
 
   aboutToDisappear(): void {
-    this.stopMdnsSafely();
     this.manualPasswordInput = '';
   }
 
@@ -97,26 +73,6 @@ export struct ConnectPage {
       });
     } catch {
       // 忽略页面销毁瞬间的 Toast 异常
-    }
-  }
-
-  private startMdnsSafely(): void {
-    const ctx: common.UIAbilityContext | undefined = this.getAbilityContext();
-    if (ctx !== undefined && this.mdnsDiscoverer !== undefined) {
-      this.mdnsDiscoverer.start(ctx);
-    }
-  }
-
-  private stopMdnsSafely(): void {
-    if (this.mdnsDiscoverer !== undefined) {
-      this.mdnsDiscoverer.stop();
-    }
-  }
-
-  private refreshMdnsSafely(): void {
-    const ctx: common.UIAbilityContext | undefined = this.getAbilityContext();
-    if (ctx !== undefined && this.mdnsDiscoverer !== undefined) {
-      this.mdnsDiscoverer.refresh(ctx);
     }
   }
 
@@ -190,28 +146,6 @@ export struct ConnectPage {
         authConnectPath: scanOutcome.authConnectPath
       });
       this.applyConnectOutcome(connectResult, scanOutcome.directory);
-    } finally {
-      this.connectingTargetLabel = '';
-      this.preparedManualUrl = '';
-    }
-  }
-
-  /**
-   * 点击 mDNS 自动发现到的局域网主机发起连接
-   */
-  private async handleConnectDiscoveredServer(item: DiscoveredLanServer): Promise<void> {
-    if (this.isAnyConnectBusy()) {
-      return;
-    }
-    this.clearStatusFeedback();
-    this.connectingTargetLabel = item.baseUrl;
-    try {
-      const result: ConnectAttemptOutcome = await appSessionHost.connectAndActivate({
-        candidateUrls: [item.baseUrl],
-        allowLoopback: false,
-        displayName: item.serviceName
-      });
-      this.applyConnectOutcome(result, undefined, item.serviceName);
     } finally {
       this.connectingTargetLabel = '';
       this.preparedManualUrl = '';
@@ -329,7 +263,6 @@ export struct ConnectPage {
   ): void {
     if (outcome.status === 'connected' && outcome.profile !== undefined) {
       this.manualPasswordInput = '';
-      this.stopMdnsSafely();
       this.showToastSafe(`已连接 ${outcome.profile.displayName}`);
       if (this.navStack.size() > 0) {
         this.navStack.pop(true);
@@ -575,130 +508,6 @@ export struct ConnectPage {
           : $r('sys.color.warning')
       )
     }
-  }
-
-  @Builder
-  private buildMdnsDiscoverySection(): void {
-    Column({ space: 10 }) {
-      Row() {
-        Row({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.ohos_wifi'))
-            .fontSize(18)
-            .fontColor([$r('sys.color.brand')])
-          Text('局域网自动发现 (mDNS)')
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('sys.color.font_primary'))
-        }
-        .layoutWeight(1)
-
-        if (this.mdnsSearching) {
-          LoadingProgress()
-            .width(16)
-            .height(16)
-            .color($r('sys.color.font_secondary'))
-            .margin({ right: 6 })
-        }
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(18)
-            .fontColor([$r('sys.color.font_primary')])
-        }
-        .width(40)
-        .height(40)
-        .backgroundColor($r('sys.color.comp_background_tertiary'))
-        .accessibilityText('重新扫描局域网 mDNS 主机')
-        .enabled(!this.isAnyConnectBusy())
-        .onClick(() => {
-          this.refreshMdnsSafely();
-        })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      if (this.discoveredServers.length === 0) {
-        Text(
-          this.mdnsStatusHint.length > 0
-            ? this.mdnsStatusHint
-            : (this.mdnsSearching
-                ? '正在监听局域网内的 OpenCode 服务广播（若当前 CLI 版本未发送 mDNS 广播，请直接扫码或手动输入内网 IP）...'
-                : '暂未发现局域网广播主机，可点击右上角刷新或手动输入地址。')
-        )
-          .fontSize(13)
-          .lineHeight(19)
-          .fontColor($r('sys.color.font_secondary'))
-          .width('100%')
-          .padding({ top: 4, bottom: 4 })
-      } else {
-        Column({ space: 8 }) {
-          ForEach(
-            this.discoveredServers,
-            (srv: DiscoveredLanServer) => {
-              Row({ space: 10 }) {
-                Column({ space: 4 }) {
-                  Row({ space: 6 }) {
-                    Text(srv.serviceName)
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor($r('sys.color.font_primary'))
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-                    Text(`${srv.rttMs} ms`)
-                      .fontSize(11)
-                      .fontColor($r('sys.color.confirm'))
-                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                      .borderRadius(8)
-                      .backgroundColor($r('sys.color.comp_background_tertiary'))
-
-                    if (srv.requiresAuth) {
-                      Text('需密码')
-                        .fontSize(11)
-                        .fontColor($r('sys.color.warning'))
-                        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                        .borderRadius(8)
-                        .backgroundColor($r('sys.color.comp_background_tertiary'))
-                    }
-                  }
-
-                  Text(srv.baseUrl)
-                    .fontSize(12)
-                    .fontColor($r('sys.color.font_secondary'))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
-
-                Button(
-                  appSessionHost.connecting && this.connectingTargetLabel === srv.baseUrl
-                    ? '连接中...'
-                    : '连接',
-                  { type: ButtonType.Capsule, stateEffect: true }
-                )
-                  .constraintSize({ minWidth: 72, minHeight: 40 })
-                  .fontSize(13)
-                  .enabled(!this.isAnyConnectBusy())
-                  .onClick(() => {
-                    this.handleConnectDiscoveredServer(srv);
-                  })
-              }
-              .width('100%')
-              .padding(12)
-              .borderRadius(12)
-              .backgroundColor($r('sys.color.comp_background_secondary'))
-            },
-            (srv: DiscoveredLanServer): string => srv.baseUrl
-          )
-        }
-        .width('100%')
-      }
-    }
-    .width('100%')
-    .padding(16)
-    .borderRadius(16)
-    .backgroundColor($r('sys.color.comp_background_list_card'))
   }
 
   @Builder
@@ -1048,7 +857,6 @@ export struct ConnectPage {
           Column({ space: 14 }) {
             this.buildScanHeroCard()
             this.buildStatusBannerCard()
-            this.buildMdnsDiscoverySection()
             this.buildManualInputSection()
             this.buildSavedProfilesSection()
           }
@@ -1086,13 +894,8 @@ export struct ConnectPage {
     })
     .onShown(() => {
       appSessionHost.reloadSavedProfiles();
-      this.startMdnsSafely();
-    })
-    .onHidden(() => {
-      this.stopMdnsSafely();
     })
     .onWillDisappear(() => {
-      this.stopMdnsSafely();
       this.manualPasswordInput = '';
     })
   }

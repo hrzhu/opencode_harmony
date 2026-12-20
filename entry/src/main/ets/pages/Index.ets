@@ -291,7 +291,7 @@ struct Index {
             }
             .width('100%')
 
-            Text('在电脑端局域网内启动 OpenCode 服务后，可通过手机扫码配对、mDNS 自动发现或手动填写内网地址立即管理会话、查看流式输出与审批工具权限。')
+            Text('在电脑端局域网内启动 OpenCode 服务后，可通过手机扫码配对或手动填写内网地址立即管理会话、查看流式输出与审批工具权限。')
               .fontSize(14)
               .lineHeight(21)
               .fontColor($r('sys.color.font_secondary'))
