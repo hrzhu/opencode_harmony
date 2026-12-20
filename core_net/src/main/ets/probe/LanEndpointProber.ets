@@ -1,6 +1,7 @@
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { connection } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { GlobalHealthDto } from 'core_model';
 import { HeaderDictionary, HttpHeaderUtils } from '../client/HttpHeaderUtils';
 import {
@@ -11,6 +12,8 @@ import {
   ParsedLanEndpoint
 } from '../guard/LanAddressGuard';
 
+const LOG_DOMAIN: number = 0x0003;
+const LOG_TAG: string = 'LanEndpointProber';
 const DEFAULT_PROBE_CONNECT_MS: number = 1800;
 const DEFAULT_PROBE_TRANSFER_MS: number = 2500;
 
@@ -281,7 +284,26 @@ export class LanEndpointProber {
     const connectMs: number = options?.connectTimeoutMs ?? DEFAULT_PROBE_CONNECT_MS;
     const transferMs: number = options?.transferTimeoutMs ?? DEFAULT_PROBE_TRANSFER_MS;
     const apiPrefix: string = HttpHeaderUtils.resolveApiPrefix(options?.apiPrefix);
-    const session: rcp.Session = rcp.createSession();
+    let session: rcp.Session;
+    try {
+      session = rcp.createSession();
+    } catch (err) {
+      const bizErr: BusinessError = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'Failed to create RCP probe session, code=%{public}d', bizErr.code ?? -1);
+      for (let i: number = 0; i < ranked.length; i++) {
+        failures.push({
+          baseUrl: ranked[i].baseUrl,
+          errorCode: bizErr.code,
+          reason: `初始化网络探测会话失败 (code=${bizErr.code ?? -1})`
+        });
+      }
+      return {
+        winner: undefined,
+        rankedCandidates: ranked,
+        rejectedCandidates: rejected,
+        failures: failures
+      };
+    }
 
     return new Promise<LanProbeSummary>((resolve) => {
       let settled: boolean = false;

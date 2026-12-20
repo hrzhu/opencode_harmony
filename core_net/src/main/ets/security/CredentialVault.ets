@@ -1,12 +1,15 @@
 import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   AuthScheme,
   DEFAULT_BASIC_AUTH_USERNAME,
   ServerCredential
 } from 'core_model';
 
+const LOG_DOMAIN: number = 0x0002;
+const LOG_TAG: string = 'CredentialVault';
 const CREDENTIAL_ALIAS_PREFIX: string = 'opencode:cred:v1:';
 const MAX_ASSET_SECRET_BYTES: number = 1024;
 const MAX_ASSET_ALIAS_BYTES: number = 256;
@@ -67,7 +70,13 @@ export class CredentialVault implements IAuthHeaderProvider {
     attrs.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_FIRST_UNLOCKED);
     attrs.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
 
-    await asset.add(attrs);
+    try {
+      await asset.add(attrs);
+    } catch (err) {
+      const bizErr: BusinessError = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'Failed to save credential to AssetStore, code=%{public}d', bizErr.code ?? -1);
+      throw new Error(`CredentialVault.save: 写入硬件安全区凭据失败 (code=${bizErr.code})`);
+    }
   }
 
   /**

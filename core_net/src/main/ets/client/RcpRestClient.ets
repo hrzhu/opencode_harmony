@@ -1,9 +1,12 @@
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LanAddressGuard, ParsedLanEndpoint } from '../guard/LanAddressGuard';
 import { IAuthHeaderProvider } from '../security/CredentialVault';
 import { HttpHeaderUtils } from './HttpHeaderUtils';
 
+const LOG_DOMAIN: number = 0x0005;
+const LOG_TAG: string = 'RcpRestClient';
 const DEFAULT_REST_CONNECT_MS: number = 8000;
 const DEFAULT_REST_TRANSFER_MS: number = 20000;
 const MAX_ERROR_SNIPPET_LENGTH: number = 512;
@@ -264,7 +267,20 @@ export class RcpRestClient {
 
   private ensureSession(): rcp.Session {
     if (this.session === undefined) {
-      this.session = rcp.createSession();
+      try {
+        this.session = rcp.createSession();
+      } catch (err) {
+        const bizErr: BusinessError = err as BusinessError;
+        hilog.error(LOG_DOMAIN, LOG_TAG, 'Failed to create RCP REST session, code=%{public}d', bizErr.code ?? -1);
+        throw new OpenCodeHttpError(
+          0,
+          'SESSION',
+          '/',
+          `创建 RCP 网络会话失败 (code=${bizErr.code ?? -1})`,
+          '',
+          bizErr.code
+        );
+      }
     }
     return this.session;
   }

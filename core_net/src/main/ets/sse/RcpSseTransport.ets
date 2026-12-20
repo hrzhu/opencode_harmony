@@ -1,9 +1,12 @@
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { SseFatalError } from 'core_model';
 import { HeaderDictionary, HttpHeaderUtils } from '../client/HttpHeaderUtils';
 import { LanAddressGuard, ParsedLanEndpoint } from '../guard/LanAddressGuard';
 
+const LOG_DOMAIN: number = 0x0004;
+const LOG_TAG: string = 'RcpSseTransport';
 const SSE_CONNECT_TIMEOUT_MS: number = 10000;
 const SSE_TRANSFER_TIMEOUT_MS: number = 0;
 const SSE_INACTIVITY_TIMEOUT_MS: number = 45000;
@@ -185,7 +188,16 @@ export class RcpSseTransport {
     const connectMs: number = params.connectTimeoutMs ?? SSE_CONNECT_TIMEOUT_MS;
     const inactivityMs: number = params.inactivityTimeoutMs ?? SSE_INACTIVITY_TIMEOUT_MS;
 
-    const session: rcp.Session = rcp.createSession();
+    let session: rcp.Session;
+    try {
+      session = rcp.createSession();
+    } catch (err) {
+      const bizErr: BusinessError = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'Failed to create RCP SSE session, code=%{public}d', bizErr.code ?? -1);
+      this.terminalHandled = true;
+      callbacks.onDisconnected(`创建 SSE 会话失败 (code=${bizErr.code ?? -1})`);
+      return;
+    }
     this.session = session;
 
     const failFatally = (statusCode: number, message: string, isAuthError: boolean): void => {
