@@ -4,7 +4,7 @@
 
 > \*\*应用名称\*\*：Opencode Remote（桌面图标名与系统应用名统一）
 
-> \*\*文档状态\*\*：v1.0.6 联调同步稿（面向 Antigravity AI 编码执行）
+> \*\*文档状态\*\*：v1.0.7 Phase 3 同步稿（面向 Antigravity AI 编码执行）
 
 > \*\*移植参考\*\*：`https://github.com/anomalyco/opencode-mobile/tree/android/v0.9.9`
 
@@ -420,19 +420,19 @@ OpencodeRemote/
 
 | API-03 | `POST /api/session` | 创建新会话（请求体 `{ title?, parentID? }`）；响应兼容裸 `SessionDto` 及 `{ data } / { session } / { info }` 包裹结构 |
 
-| API-04 | `GET /api/session/status` | 批量获取各会话 `idle / busy / retry` 运行态 |
+| API-04 | `GET /api/session/status` | （旧版兼容）批量获取各会话 `idle / busy / retry` 运行态；OpenCode v2 实测已废弃该端点（返回 `400` / `404`），客户端对账遇到 `400/404` 静默降级跳过，优先根据 `GET /api/session` 的 `time.busy` / `time.idle` 推导运行态 |
 
-| API-05 | `GET /api/session/:id/message` | 拉取会话完整历史消息与 Parts 快照（水合与重连对账用） |
+| API-05 | `GET /api/session/:id/message` | 拉取会话历史消息快照（水合与重连对账用）；兼容 v2 分页倒序包裹 `{"data": \[...], "cursor": {...}}` 并重排为按 `time.created` 升序，支持 v2 扁平 `user / assistant / idle` 与 `content\[]`（`reasoning` / `text` / `tool`，过滤空白/加密 `reasoning`，拼接工具 `state.content\[]` 并提取 `metadata.exit / truncated / files`）及旧版 `{ info, parts }` 结构 |
 
-| API-06 | `POST /api/session/:id/prompt\_async` | 异步发送指令（`{ parts: \[{ type: 'text', text }] }`），返回 `204`，杜绝长同步超时 |
+| API-06 | `POST /api/session/:id/prompt` | 发送用户指令：v2 优先调用 `POST /api/session/:id/prompt`（扁平请求体 `{"text": "...", "id": "msg\_..."}`）；仅在命中 HTTP `404` 时平滑回退旧版 `POST /api/session/:id/prompt\_async`（`{ parts: \[{ type: 'text', text }] }`） |
 
-| API-07 | `POST /api/session/:id/abort` | 中断正在生成的会话任务 |
+| API-07 | `POST /api/session/:id/interrupt?resume=true` | 中断正在生成的会话任务：v2 优先调用 `POST /api/session/:id/interrupt?resume=true`（`Content-Type: application/json`，空体 `{}`）；仅在命中 HTTP `404` 时平滑回退旧版 `POST /api/session/:id/abort` |
 
 | API-08 | `GET /api/session/:id/diff` | 获取会话代码变更列表（兼容 `diff`/`patch` 及 `before`/`after` 降级） |
 
-| API-09 | `GET /api/permission` | 拉取服务端所有待处理权限请求（前台重连对账防遗漏） |
+| API-09 | `GET /api/permission` | （旧版兼容）拉取服务端待处理底层权限请求；OpenCode v2 实测已废弃该端点（返回 `404` / `400`），客户端对账遇到 `400/404` 静默降级跳过且保留当前活跃的 v2 交互表单项 |
 
-| API-10 | `POST /api/permission/:requestID/reply` | 提交权限决策（请求体 `{ reply: 'once' \\| 'always' \\| 'reject', message? }`） |
+| API-10 | `POST /api/session/:id/form/:formID/reply` | 提交交互表单或权限审批回复：v2 优先通过 `POST /api/session/:id/form/:formID/reply` 提交 `{ answer: Record<string, string> }`；同时保留旧版 `POST /api/permission/:requestID/reply`（`{ reply: 'once' \\| 'always' \\| 'reject', message? }`）兼容 |
 
 | API-11 | `GET /auth/connect/:code` | 一次性 `opencode pair` 配对码兑换（请求头 `Accept: application/json`，优先根路径 `/auth/connect/:code`，兼容 `/api/auth/connect/:code` 与 `POST` 兜底）；返回 `token` / `sessionToken` 后依次校验 Basic Auth（用户名 `opencode`）与 Bearer 鉴权方案 |
 
@@ -456,7 +456,11 @@ OpencodeRemote/
 
 &#x20;  \* 正确处理跨分片 `\\r\\n` 换行、多行 `data:` 拼接、`:` 注释心跳行、`id:`（缓存 `Last-Event-ID`）与 `retry:` 字段。
 
-&#x20;  \* 同时兼容实测 `/api/event`（`{ id, type, data }`）、旧版 `/event`（`{ type, properties }`）与 `/api/global/event`（`{ directory, payload }`）包裹结构，载荷字段按 `raw.data ?? raw.properties ?? raw.payload` 优先级提取；文本增量同时消费 `message.part.delta` 主通道和 `message.part.updated` 长度差分兜底通道。
+&#x20;  \* 同时兼容实测 `/api/event`（`{ id, created, type, location?, data, durable? }`）、旧版 `/event`（`{ type, properties }`）与 `/api/global/event`（`{ directory, payload }`）包裹结构，载荷字段按 `raw.data ?? raw.properties ?? raw.payload` 优先级提取。
+
+&#x20;  \* \*\*OpenCode v2 实测完整事件归一化\*\*：覆盖 `session.reasoning.*`（`started` / `delta` / `ended`）、`session.text.*`（`started` / `delta` / `ended`）、`session.tool.*`（`input.started` / `called` / `progress` / `success` / `error`）、`session.execution.*`（`started` / `succeeded` / `aborted` / `failed`）、`session.step.*`、`session.inbox.enqueued`、`form.created` / `form.replied`，并兼容旧版 `message.part.delta` / `message.part.updated`（长度差分兜底）与 `permission.asked` / `permission.replied`；静默忽略后台元数据事件（如 `agent.*`、`model.*`、`session.usage.updated`）。
+
+&#x20;  \* \*\*思考/正文独立建键防时序覆盖规则\*\*：流式合帧与增量引擎强制将思考通道（`${messageId}:reasoning:${ordinal}`）与正文通道（`${messageId}:text:${ordinal}`）完全独立建键；即使实测中 `session.reasoning.ended` 晚于 `session.text.started` 及多条 `session.text.delta` 到达，也仅校准并冻结对应思考块，绝不覆盖或清空正在流式输出的正文块；空白或加密思考内容直接跳过不生成空块。
 
 3\. \*\*前后台切换与网络感知重连（`SseConnectionManager`）\*\*：
 
@@ -478,7 +482,7 @@ OpencodeRemote/
 
 
 
-\### 5.1 FR-01：局域网连接、配对与发现（`ConnectPage`）
+\### 5.1 FR-01：局域网连接与配对（`ConnectPage`）
 
 
 
@@ -548,41 +552,49 @@ OpencodeRemote/
 
 \* \*\*33ms Token 合帧器（`DeltaBatcher`）\*\*：
 
-&#x20; \* 高频 `message.text.delta` 按 `messageId:partId` 在纯 Map 中拼接，每 33ms 批量提交一次，将 UI 刷新压至 30fps。
+&#x20; \* 高频 `session.reasoning.delta` / `session.text.delta` / `message.text.delta` 按 `${messageId}:reasoning|text:${ordinal}` 独立通道在纯 Map 中拼接，每 33ms 批量提交一次，将 UI 刷新压至 30fps。
 
-&#x20; \* 遇到 `permission.asked`、`tool.updated`、`session.status` 等控制事件前必须先执行 `flushNow()`，保证“文本说明先于工具卡与审批卡”的因果顺序。
+&#x20; \* 遇到 `form.created`、`permission.asked`、`session.tool.*`、`session.reasoning.ended`、`session.text.ended`、`session.status` 等控制事件前必须先执行 `flushNow()`，保证“文本说明先于工具卡与审批卡”的因果顺序。
 
-\* \*\*块级增量解析引擎（`PartMarkdownStream`）\*\*：
+\* \*\*块级增量解析引擎（`IncrementalMarkdownEngine`）\*\*：
 
-&#x20; \* 将消息扁平拆分为独立的 `@ObservedV2` `MarkdownBlockItem`（`USER\_MESSAGE`、`TOOL\_CARD`、`HEADING`、`PARAGRAPH`、`QUOTE`、`LIST\_ITEM`、`CODE\_BLOCK`）。
+&#x20; \* 将消息扁平拆分为独立的 `@ObservedV2` `MarkdownBlockItem`（`USER\_MESSAGE`、`REASONING\_BLOCK`、`TOOL\_CARD`、`HEADING`、`PARAGRAPH`、`QUOTE`、`LIST\_ITEM`、`CODE\_BLOCK`）。
 
-&#x20; \* 历史闭合块标记 `finalized = true` 后彻底冻结，流式吐字仅原地修改最后一个活跃块的 `@Trace` 字段，单帧解析复杂度保持 $O(\\text{tail})$。
+&#x20; \* 历史闭合块标记 `finalized = true` 后彻底冻结，流式吐字仅原地修改最后一个活跃块的 `@Trace` 字段，单帧解析复杂度保持 $O(\\text{tail})$；思考流与正文流严格分键隔离，防止晚到的 `session.reasoning.ended` 覆盖正文。
 
 &#x20; \* 支持粗体、斜体、行内代码等行内语法（未闭合标记流式降级为普通文本防闪烁）；代码块引入 `previewLine` 承接未换行尾行避免重复拼接。
 
-\* \*\*虚拟化列表与代码块渲染（`TranscriptListView` \& `CodeBlockView`）\*\*：
+\* \*\*可折叠思考块、工具状态卡与虚拟化代码块渲染（`TranscriptListView` \& `MarkdownBlockView`）\*\*：
 
-&#x20; \* 使用 `List` + `LazyForEach`（或 V2 `Repeat.virtualScroll`），Key 严格固定为不可变 `blockId`（严禁拼入 `rawText` 或 `version` 导致每帧重建 `ListItem`）。
+&#x20; \* \*\*`REASONING\_BLOCK`（`ReasoningCard`）\*\*：默认折叠，展示“思考过程”及思考中/已完成状态，点击平滑展开/收起；空文本或加密空思考不渲染。
 
-&#x20; \* 代码块使用 `TextController + MutableStyledString` 渲染单节点语法高亮（禁止为每个词法 Token 创建独立 `Span`），顶部显示语言名与“复制 / 生成中...”状态，支持横向滚动与一键复制。
+&#x20; \* \*\*`TOOL\_CARD`（`ToolCard`）\*\*：展示工具名（`shell` / `read` / `write` / `edit` / `question` 等）、图标+文案双通道运行态胶囊（运行中/已完成/失败）、单行输入摘要（命令或文件路径）以及退出码/文件改动行数（如 `exit 0` / `+2 -2`），点击平滑展开/折叠查看完整输出预览与文件清单。
 
-&#x20; \* \*\*智能贴底滚动\*\*：在底部时随 `streamTick` 无动画贴底；用户手指向上滑动离开最后 2 块立即解锁贴底，右下角浮现“回到底部”按钮。
+&#x20; \* 使用 `List` + `LazyForEach`（`TranscriptDataSource`），Key 严格固定为不可变 `blockId`（严禁拼入 `rawText` 或 `revision` 导致每帧重建 `ListItem`）。
 
-\* \*\*底部输入栏\*\*：支持多行文本与 `/` 斜杠命令输入；发送时乐观插入用户气泡，服务端返回前显示真实运行状态；会话处于 `busy` 时提供一键“停止生成”按钮触发 `abort`。
+&#x20; \* \*\*`CODE\_BLOCK`（`CodeBlockView`）\*\*：使用 `TextController + MutableStyledString` 渲染单节点语法高亮（禁止为每个词法 Token 创建独立 `Span`），顶部显示语言名、“生成中...”状态与一键复制按钮（调用 `@kit.BasicServicesKit` `pasteboard`，展示真实复制成功/失败反馈），支持横向滚动。
+
+&#x20; \* \*\*智能贴底滚动\*\*：在底部时随 `streamTick` 无动画贴底；用户手指向上滑动离开最后 2 块立即解锁贴底，不再强行拉回底部，并在右下角浮现“回到底部”悬浮按钮（点击平滑回底并重新锁底）。
+
+\* \*\*底部输入栏\*\*：支持多行文本与 `/` 基础斜杠命令输入；发送时乐观插入用户气泡（待 `session.inbox.enqueued` 按 `inboxID` 幂等确认），发送按钮展示真实发送中态；会话处于 `busy` 时提供一键“停止生成”按钮触发 `POST /api/session/:id/interrupt?resume=true`（404 回退 `/abort`），展示真实“正在停止...”进行态，失败时内联提示可恢复。
 
 
 
-\### 5.5 FR-05：并发权限审批队列（`PermissionQueueStore` \& `PermissionApprovalDock`）
+\### 5.5 FR-05：统一审批与交互表单队列（`PermissionQueueStore` \& `PermissionApprovalDock`）
 
 
 
-\* \*\*非阻塞停靠布局\*\*：停靠在 `ChatPage` 输入框正上方（严禁使用全屏模态弹窗遮挡上方对话与代码上下文）。
+\* \*\*非阻塞停靠布局\*\*：停靠在 `ChatPage` 输入框正上方（严禁使用全屏模态弹窗遮挡上方对话与代码上下文）；首页 `Index` 顶部跨会话提醒条直连 `PermissionQueueStore`，存在待处理表单或权限时常驻显示，点击直达对应会话。
 
-\* \*\*并发排队与翻页\*\*：按 `request.id` 幂等去重入队，多条并发请求展示 `1 / N` 前后翻页器；当待审批请求来自后台子 Agent 或其他会话时，显示“来自其他会话 · 点击查看”直达跳转标签。
+\* \*\*统一队列、并发排队与翻页\*\*：统一承载 OpenCode v2 `form.created`（`kind: 'form'`）与旧版 `permission.asked`（`kind: 'permission'`），按 `id` 幂等去重入队，多条并发请求展示 `1 / N` 前后翻页器；当待处理项来自后台子 Agent 或其他会话时，显示“来自其他会话 · 点击查看”直达跳转标签。
 
-\* \*\*风险分级与防误触\*\*：对 `bash` / `shell` / `external\_directory` 标示高风险警示色；待执行命令/路径放入限高可滚动等宽预览区支持复制；点击“始终允许”前增加轻二次确认防单手误触。
+\* \*\*双形态渲染与风险防护\*\*：
 
-\* \*\*异步真实性与多端同步\*\*：点击“仅本次允许 / 始终允许 / 拒绝”后按钮立刻置灰进入“提交中...”状态（防连点），成功才出队，失败保留卡片并展示内联错误可原地重试；收到 SSE `permission.replied` 或重连对账发现电脑端已处理时自动消除。
+&#x20; \* \*\*v2 交互表单（`form`）\*\*：展示标题、说明、可点击选项列表（`label` + `description`）；当 `field.custom === true`（兼容 `allowCustom`）时提供可展开的自定义文本输入框；支持单字段快速点选提交与多字段统一提交。
+
+&#x20; \* \*\*底层权限审批（`permission`）\*\*：对 `bash` / `shell` / `external\_directory` 标示高风险警示色；待执行命令/路径放入限高可滚动等宽预览区支持一键复制；点击“始终允许”前增加轻二次确认防单手误触。
+
+\* \*\*异步真实性与多端同步\*\*：点击提交或审批按钮后立刻置灰锁定进入“提交中...”状态（防连点），仅服务端确认成功后才出队，失败保留卡片并展示内联错误支持原地重试；收到 SSE `form.replied` / `permission.replied` 或重连对账发现电脑端已处理时自动消除。
 
 
 
@@ -750,7 +762,7 @@ Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测�
 
 | :--- | :--- |
 
-| \*\*不同版本 `opencode serve` 路由或字段微调\*\* | 联调前从本地 `http://127.0.0.1:4096/doc` 导出实际 OpenAPI 3.1 JSON 核对；`RcpRestClient` 预留 `apiPrefix`；SSE 兼容 `part.delta` 与 `part.updated` 双通道；`diff` 兼容 `patch` 与 `before/after` |
+| \*\*不同版本 `opencode serve` 路由或字段微调\*\* | `RcpRestClient` 预留 `apiPrefix`（默认 `/api`）；`prompt` 与 `interrupt?resume=true` 对 `404` 自动回退旧版 `/prompt\_async` 与 `/abort`；`/session/status` 与 `/permission` 对 `400/404` 静默降级；SSE 同时归一化 v2 `session.*` / `form.*` 与旧版 `message.part.*` / `permission.*` 双通道；`diff` 兼容 `patch` 与 `before/after` |
 
 | \*\*一次性 `opencode pair` 配对码兑换接口差异\*\* | 严格在并发探测胜出单一局域网地址后再执行单通道兑换；联调核对实际配对端点后同步更新本 PRD 第 4.1 节与 `ConnectPage` |
 
@@ -787,4 +799,6 @@ Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测�
 | v1.0.5 | 2026-12-20 | 修复点击新建会话触发 `cannot read property slice of undefined`：适配 `POST /api/session` 的 `{ data } / { session } / { info }` 包裹响应并加固 `normalizeSessionDto` 与 `Index.resolveSessionTitle` 空值保护 | 4.1、10 / `LanOpenCodeClient.ets`、`Index.ets`、`PairingQrScanner.test.ets` | Gemini 4 Neon |
 
 | v1.0.6 | 2026-12-20 | 精简移除客户端 mDNS 局域网自动发现模块（新版 OpenCode v2 `opencode serve` 已移除 `--mdns` 广播能力）：删除 `LanMdnsDiscoverer`，`ConnectPage` 聚焦扫码配对、手动输入与已保存主机档案 | 2.1–2.3、3.1–3.3、5.1、8、10 / `ConnectPage.ets`、`Index.ets`、`PairingQrScanner.ets` | Gemini 4 Neon |
+
+| v1.0.7 | 2026-12-21 | 同步 Phase 3A/3B OpenCode v2 协议与流式对话/审批完整实现：更新 `/prompt`、`/interrupt?resume=true`（含 404 回退）、`/form/:formID/reply`、v2 分页倒序消息与 `content\[]` 结构、`/session/status` 与 `/permission` 400/404 静默降级；补充 v2 SSE 全量事件与思考/正文独立建键防覆盖规则；补充 `REASONING\_BLOCK`、`TOOL\_CARD` 及统一承载 `form.created` 与 `permission.asked` 的底部停靠卡；清理第 5.1 节“与发现”标题残留与第 9 章 `/doc` 导出说明 | 4.1、4.2、5.1、5.4、5.5、9、10 / `core\_model`、`core\_net`、`feature\_chat`、`ChatPage.ets`、`Index.ets` | Gemini 4 Neon |
 
