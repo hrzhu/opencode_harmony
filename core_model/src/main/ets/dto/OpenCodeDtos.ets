@@ -519,6 +519,7 @@ export interface FormFieldDto {
   placeholder?: string;
   defaultValue?: string;
   multiple?: boolean;
+  custom?: boolean;
   allowCustom?: boolean;
   options?: FormFieldOptionDto[];
 }
@@ -538,6 +539,7 @@ export interface RawFormFieldDto {
   placeholder?: string;
   defaultValue?: string;
   multiple?: boolean;
+  custom?: boolean;
   allowCustom?: boolean;
   options?: Object[];
 }

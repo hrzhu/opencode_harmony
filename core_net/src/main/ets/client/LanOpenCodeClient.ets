@@ -2108,6 +2108,7 @@ export class LanOpenCodeClient implements IOpenCodeClient {
           }
         }
 
+        const supportsCustom: boolean | undefined = f.custom !== undefined ? f.custom : f.allowCustom;
         fields.push({
           key: key,
           label: label,
@@ -2117,7 +2118,8 @@ export class LanOpenCodeClient implements IOpenCodeClient {
           placeholder: f.placeholder,
           defaultValue: f.defaultValue,
           multiple: f.multiple,
-          allowCustom: f.allowCustom,
+          custom: supportsCustom,
+          allowCustom: supportsCustom,
           options: normalizedOptions
         });
       }
