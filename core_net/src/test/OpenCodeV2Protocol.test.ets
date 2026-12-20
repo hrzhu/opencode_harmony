@@ -1,5 +1,6 @@
 import { describe, it, expect } from '@ohos/hypium';
 import {
+  ModelInfoDto,
   NormalizedSseEvent,
   PermissionRequestDto,
   SessionDto,
@@ -432,7 +433,6 @@ export default function openCodeV2ProtocolTest(): void {
         'experimental.job.updated',
         'session.usage.updated',
         'session.viewed',
-        'session.model.selected',
         'session.instructions.updated',
         'session.inbox.delivered',
         'session.step.first-token',
@@ -464,6 +464,165 @@ export default function openCodeV2ProtocolTest(): void {
       });
       expect(unknownRes.length).assertEqual(1);
       expect(unknownRes[0].kind).assertEqual('raw.unknown');
+
+      client.dispose();
+    });
+
+    it('parses_v2_model_list_filters_disabled_maps_limits_and_variants_and_builds_directory_query', 0, async () => {
+      const recordedPaths: string[] = [];
+      const modelPayload: string = '{' +
+        '"data":[' +
+          '{' +
+            '"id":"claude-sonnet-4",' +
+            '"modelID":"claude-sonnet-4",' +
+            '"providerID":"anthropic",' +
+            '"name":"Claude Sonnet 4",' +
+            '"enabled":true,' +
+            '"status":"active",' +
+            '"limit":{"context":200000,"output":16384},' +
+            '"variants":["low","high","max"]' +
+          '},' +
+          '{' +
+            '"id":"legacy-disabled",' +
+            '"modelID":"legacy-disabled",' +
+            '"providerID":"anthropic",' +
+            '"name":"Disabled Model",' +
+            '"enabled":false,' +
+            '"status":"active"' +
+          '},' +
+          '{' +
+            '"id":"gemini-2.5-pro",' +
+            '"providerID":"google",' +
+            '"name":"Gemini 2.5 Pro",' +
+            '"status":"beta",' +
+            '"limit":{"context":1000000},' +
+            '"variants":{"low":{"thinkingBudget":1024},"high":{"thinkingBudget":8192}}' +
+          '}' +
+        ']' +
+      '}';
+
+      const client: LanOpenCodeClient = new LanOpenCodeClient({
+        baseUrl: 'http://192.168.1.20:4096',
+        restRequestOverride: async (_method: string, path: string, _body?: Object): Promise<RestRawResponse> => {
+          recordedPaths.push(path);
+          return {
+            statusCode: 200,
+            contentType: 'application/json',
+            bodyText: modelPayload,
+            rttMs: 5
+          };
+        }
+      });
+
+      // 1. 传入 workspaceDirectory 时携带 location[directory] 查询参数
+      const withDirModels: ModelInfoDto[] = await client.listModels('/repo/opencode harmony');
+      expect(recordedPaths.length).assertEqual(1);
+      expect(recordedPaths[0]).assertEqual('/model?location[directory]=%2Frepo%2Fopencode%20harmony');
+
+      // enabled: false 被过滤，仅保留 2 个可用模型
+      expect(withDirModels.length).assertEqual(2);
+      expect(withDirModels[0].id).assertEqual('claude-sonnet-4');
+      expect(withDirModels[0].modelID).assertEqual('claude-sonnet-4');
+      expect(withDirModels[0].providerID).assertEqual('anthropic');
+      expect(withDirModels[0].name).assertEqual('Claude Sonnet 4');
+      expect(withDirModels[0].enabled).assertTrue();
+      expect(withDirModels[0].status).assertEqual('active');
+      expect(withDirModels[0].limit?.context).assertEqual(200000);
+      expect(withDirModels[0].variants?.length).assertEqual(3);
+      expect(withDirModels[0].variants?.[2]).assertEqual('max');
+
+      expect(withDirModels[1].id).assertEqual('gemini-2.5-pro');
+      expect(withDirModels[1].modelID).assertEqual('gemini-2.5-pro');
+      expect(withDirModels[1].providerID).assertEqual('google');
+      expect(withDirModels[1].status).assertEqual('beta');
+      expect(withDirModels[1].limit?.context).assertEqual(1000000);
+      expect(withDirModels[1].variants?.length).assertEqual(2);
+      expect(withDirModels[1].variants?.[0]).assertEqual('low');
+      expect(withDirModels[1].variants?.[1]).assertEqual('high');
+
+      // 2. 无 workspaceDirectory 且客户端未绑定默认目录时不强传 query 参数
+      const noDirModels: ModelInfoDto[] = await client.listModels();
+      expect(noDirModels.length).assertEqual(2);
+      expect(recordedPaths[1]).assertEqual('/model');
+
+      client.dispose();
+    });
+
+    it('selects_session_model_with_exact_payload_and_normalizes_sse_session_model_selected', 0, async () => {
+      const recordedCalls: RecordedRestCall[] = [];
+      let failNext: boolean = false;
+      const client: LanOpenCodeClient = new LanOpenCodeClient({
+        baseUrl: 'http://192.168.1.20:4096',
+        restRequestOverride: async (method: string, path: string, body?: Object): Promise<RestRawResponse> => {
+          recordedCalls.push({
+            method: method,
+            path: path,
+            bodyText: body !== undefined ? JSON.stringify(body) : ''
+          });
+          if (failNext) {
+            return {
+              statusCode: 500,
+              contentType: 'application/json',
+              bodyText: '{"error":"provider unavailable"}',
+              rttMs: 4
+            };
+          }
+          return {
+            statusCode: 200,
+            contentType: 'application/json',
+            bodyText: '{}',
+            rttMs: 4
+          };
+        }
+      });
+
+      await client.selectSessionModel('ses_model_1', 'claude-sonnet-4', 'anthropic');
+      expect(recordedCalls.length).assertEqual(1);
+      expect(recordedCalls[0].method).assertEqual('POST');
+      expect(recordedCalls[0].path).assertEqual('/session/ses_model_1/model');
+      expect(recordedCalls[0].bodyText).assertEqual('{"model":{"id":"claude-sonnet-4","providerID":"anthropic"}}');
+
+      // 服务端失败时向上抛错，不伪成功
+      failNext = true;
+      let threwOnFail: boolean = false;
+      try {
+        await client.selectSessionModel('ses_model_1', 'bad-model', 'openai');
+      } catch (err) {
+        threwOnFail = err instanceof OpenCodeHttpError && err.statusCode === 500;
+      }
+      expect(threwOnFail).assertTrue();
+
+      // SSE session.model.selected 归一化：完整 model 对象
+      const evFull: NormalizedSseEvent[] = client.normalizeSseFrame({
+        event: 'message',
+        data: '{"id":"m_ev_1","type":"session.model.selected","data":{"sessionID":"ses_model_1","model":{"id":"claude-sonnet-4","modelID":"claude-sonnet-4","providerID":"anthropic","name":"Claude Sonnet 4"}}}'
+      });
+      expect(evFull.length).assertEqual(1);
+      expect(evFull[0].kind).assertEqual('session.model.selected');
+      expect(evFull[0].sessionId).assertEqual('ses_model_1');
+      expect(evFull[0].modelId).assertEqual('claude-sonnet-4');
+      expect(evFull[0].providerId).assertEqual('anthropic');
+      expect(evFull[0].modelName).assertEqual('Claude Sonnet 4');
+
+      // SSE session.model.selected 归一化：精简对象 { id, providerID }
+      const evMinimal: NormalizedSseEvent[] = client.normalizeSseFrame({
+        event: 'message',
+        data: '{"id":"m_ev_2","type":"session.model.selected","data":{"sessionID":"ses_model_1","model":{"id":"gpt-5","providerID":"openai"}}}'
+      });
+      expect(evMinimal.length).assertEqual(1);
+      expect(evMinimal[0].kind).assertEqual('session.model.selected');
+      expect(evMinimal[0].modelId).assertEqual('gpt-5');
+      expect(evMinimal[0].providerId).assertEqual('openai');
+
+      // SSE session.model.selected 归一化：扁平字段 { providerID, modelID }
+      const evFlat: NormalizedSseEvent[] = client.normalizeSseFrame({
+        event: 'message',
+        data: '{"id":"m_ev_3","type":"session.model.selected","data":{"sessionID":"ses_model_1","providerID":"google","modelID":"gemini-2.5-pro"}}'
+      });
+      expect(evFlat.length).assertEqual(1);
+      expect(evFlat[0].kind).assertEqual('session.model.selected');
+      expect(evFlat[0].modelId).assertEqual('gemini-2.5-pro');
+      expect(evFlat[0].providerId).assertEqual('google');
 
       client.dispose();
     });

@@ -1,6 +1,7 @@
 import { describe, it, expect } from '@ohos/hypium';
 import {
   FormRequestDto,
+  ModelInfoDto,
   PermissionRequestDto
 } from 'core_model';
 import { LanOpenCodeClient, RestRawResponse } from 'core_net';
@@ -9,6 +10,11 @@ import { BatchedDeltaChunk, DeltaBatcher, DeltaBatcherScheduler } from '../main/
 import { IncrementalMarkdownEngine } from '../main/ets/feature_chat/markdown/IncrementalMarkdownEngine';
 import { InlineTextSpan, MarkdownBlockItem, TranscriptStructureEvent } from '../main/ets/feature_chat/markdown/MarkdownModel';
 import { ApprovalQueueItem, PermissionQueueStore } from '../main/ets/feature_chat/permission/PermissionQueueStore';
+import {
+  formatModelContextLimit,
+  groupModelsByProvider,
+  ModelProviderGroup
+} from '../main/ets/feature_chat/ui/ModelPickerSheet';
 
 interface ScheduledTimerEntry {
   id: number;
@@ -512,6 +518,115 @@ export default function chatEngineAndPermissionTest(): void {
       expect(engine.blocks[0].interrupted).assertTrue();
       expect(engine.blocks[0].streaming).assertFalse();
       expect(engine.blocks[1].blockType).assertEqual('TURN_INTERRUPTED');
+    });
+
+    it('app_session_host_loads_models_switches_truthfully_preserves_on_error_and_syncs_sse_model_selected', 0, async () => {
+      const host: AppSessionHost = new AppSessionHost();
+      let failModelSwitch: boolean = false;
+      let lastModelPostBody: string = '';
+
+      const client: LanOpenCodeClient = new LanOpenCodeClient({
+        baseUrl: 'http://192.168.1.30:4096',
+        restRequestOverride: async (method: string, path: string, body?: Object): Promise<RestRawResponse> => {
+          if (method === 'GET' && path === '/session/ses_m/message') {
+            return {
+              statusCode: 200,
+              contentType: 'application/json',
+              bodyText: '{"data":[{"id":"u_1","type":"user","text":"检查构建","time":{"created":100}}]}',
+              rttMs: 3
+            };
+          }
+          if (method === 'GET' && path.indexOf('/model') === 0) {
+            return {
+              statusCode: 200,
+              contentType: 'application/json',
+              bodyText: '{"data":[' +
+                '{"id":"claude-sonnet-4","modelID":"claude-sonnet-4","providerID":"anthropic","name":"Claude Sonnet 4","enabled":true,"status":"active","limit":{"context":200000},"variants":["low","high"]},' +
+                '{"id":"disabled-x","modelID":"disabled-x","providerID":"anthropic","name":"Hidden Model","enabled":false},' +
+                '{"id":"gemini-2.5-pro","modelID":"gemini-2.5-pro","providerID":"google","name":"Gemini 2.5 Pro","enabled":true,"status":"beta","limit":{"context":1000000},"variants":["low","high","max"]}' +
+              ']}',
+              rttMs: 4
+            };
+          }
+          if (method === 'POST' && path === '/session/ses_m/model') {
+            lastModelPostBody = body !== undefined ? JSON.stringify(body) : '';
+            if (failModelSwitch) {
+              return {
+                statusCode: 503,
+                contentType: 'application/json',
+                bodyText: '{"error":"upstream error"}',
+                rttMs: 4
+              };
+            }
+            return {
+              statusCode: 200,
+              contentType: 'application/json',
+              bodyText: '{}',
+              rttMs: 4
+            };
+          }
+          return { statusCode: 200, contentType: 'application/json', bodyText: '{}', rttMs: 2 };
+        }
+      });
+
+      host.attachClientForTesting(client);
+
+      // 1. 打开会话并加载可用模型列表（enabled: false 自动过滤）
+      const opened: boolean = await host.openSession('ses_m', '模型切换测试', '/repo/app');
+      expect(opened).assertTrue();
+      const models: ModelInfoDto[] = await host.loadAvailableModels();
+      expect(models.length).assertEqual(2);
+      expect(host.resolveActiveModelDisplayLabel()).assertEqual('选择模型');
+
+      // 2. 切换至 Claude Sonnet 4：服务端确认成功后才更新已选模型
+      const switchedFirst: boolean = await host.selectActiveSessionModel(models[0]);
+      expect(switchedFirst).assertTrue();
+      expect(lastModelPostBody).assertEqual('{"model":{"id":"claude-sonnet-4","providerID":"anthropic"}}');
+      expect(host.activeSessionModelId).assertEqual('claude-sonnet-4');
+      expect(host.activeSessionModelProviderId).assertEqual('anthropic');
+      expect(host.activeSessionModelName).assertEqual('Claude Sonnet 4');
+      expect(host.resolveActiveModelDisplayLabel()).assertEqual('Claude Sonnet 4');
+      expect(host.isModelSelected(models[0])).assertTrue();
+      expect(host.isModelSelected(models[1])).assertFalse();
+      expect(host.switchingModel).assertFalse();
+
+      // 3. 切换失败时严格保留原已选模型，并在面板内保留真实错误（严禁伪成功）
+      failModelSwitch = true;
+      const switchedFail: boolean = await host.selectActiveSessionModel(models[1]);
+      expect(switchedFail).assertFalse();
+      expect(host.activeSessionModelId).assertEqual('claude-sonnet-4');
+      expect(host.activeSessionModelName).assertEqual('Claude Sonnet 4');
+      expect(host.isModelSelected(models[0])).assertTrue();
+      expect(host.isModelSelected(models[1])).assertFalse();
+      expect(host.modelSwitchError.length > 0).assertTrue();
+      expect(host.switchingModel).assertFalse();
+
+      // 4. 模拟电脑端网页/TUI 切换模型推送 SSE session.model.selected（仅带 id + providerID 也能自动解析目录友好名）
+      host.handleSseEvent({
+        kind: 'session.model.selected',
+        rawType: 'session.model.selected',
+        sessionId: 'ses_m',
+        modelId: 'gemini-2.5-pro',
+        providerId: 'google'
+      });
+      expect(host.activeSessionModelId).assertEqual('gemini-2.5-pro');
+      expect(host.activeSessionModelProviderId).assertEqual('google');
+      expect(host.activeSessionModelName).assertEqual('Gemini 2.5 Pro');
+      expect(host.resolveActiveModelDisplayLabel()).assertEqual('Gemini 2.5 Pro');
+      expect(host.isModelSelected(models[1])).assertTrue();
+      expect(host.modelSwitchError).assertEqual('');
+
+      // 5. 校验上下文长度格式化与提供商分组工具函数
+      expect(formatModelContextLimit(200000)).assertEqual('200K');
+      expect(formatModelContextLimit(131072)).assertEqual('128K');
+      expect(formatModelContextLimit(1000000)).assertEqual('1M');
+      expect(formatModelContextLimit(1048576)).assertEqual('1M');
+      const groups: ModelProviderGroup[] = groupModelsByProvider(models);
+      expect(groups.length).assertEqual(2);
+      expect(groups[0].providerId).assertEqual('anthropic');
+      expect(groups[1].providerId).assertEqual('google');
+
+      host.dispose();
     });
   });
 }
