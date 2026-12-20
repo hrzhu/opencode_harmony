@@ -6,6 +6,7 @@ import {
   MarkdownBlockItem,
   ToolCardFileSummary
 } from '../markdown/MarkdownModel';
+import { appPreferencesStore } from '../../storage/AppPreferencesStore';
 
 // 代码块高对比度暗色语法高亮配色（兼容系统浅色/深色主题）
 const CODE_SURFACE_BG: string = '#141820';
@@ -311,13 +312,13 @@ export struct CodeBlockView {
     return raw;
   }
 
-  private syncStyledStringIfNeeded(): void {
+  private syncStyledStringIfNeeded(forceApply: boolean = false): void {
     if (!this.textMounted) {
       return;
     }
     const codeText: string = this.getDisplayCode();
     const lang: string = this.block.language;
-    if (codeText === this.lastRenderedCode && lang === this.lastRenderedLanguage && this.styledString.length > 0) {
+    if (!forceApply && codeText === this.lastRenderedCode && lang === this.lastRenderedLanguage && this.styledString.length > 0) {
       return;
     }
     this.lastRenderedCode = codeText;
@@ -433,9 +434,10 @@ export struct CodeBlockView {
       .backgroundColor(CODE_HEADER_BG)
       .alignItems(VerticalAlign.Center)
 
-      // 横向可滚动单节点代码视图
-      Scroll() {
+      // 根据本地显示偏好切换自动换行或横向滚动（单节点高亮渲染）
+      if (appPreferencesStore.codeBlockWordWrap) {
         Text(undefined, { controller: this.textController })
+          .width('100%')
           .fontSize(13)
           .lineHeight(20)
           .fontFamily('monospace')
@@ -444,7 +446,7 @@ export struct CodeBlockView {
           .padding({ left: 12, right: 14, top: 10, bottom: 12 })
           .onAppear(() => {
             this.textMounted = true;
-            this.syncStyledStringIfNeeded();
+            this.syncStyledStringIfNeeded(true);
           })
           .onAreaChange(() => {
             if (!this.textMounted) {
@@ -452,11 +454,31 @@ export struct CodeBlockView {
             }
             this.syncStyledStringIfNeeded();
           })
+      } else {
+        Scroll() {
+          Text(undefined, { controller: this.textController })
+            .fontSize(13)
+            .lineHeight(20)
+            .fontFamily('monospace')
+            .fontColor(CODE_TEXT_DEFAULT)
+            .copyOption(CopyOptions.LocalDevice)
+            .padding({ left: 12, right: 14, top: 10, bottom: 12 })
+            .onAppear(() => {
+              this.textMounted = true;
+              this.syncStyledStringIfNeeded();
+            })
+            .onAreaChange(() => {
+              if (!this.textMounted) {
+                this.textMounted = true;
+              }
+              this.syncStyledStringIfNeeded();
+            })
+        }
+        .width('100%')
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring)
       }
-      .width('100%')
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
     }
     .width('100%')
     .borderRadius(12)

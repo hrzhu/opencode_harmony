@@ -27,6 +27,7 @@ import {
   RestRawResponse
 } from 'core_net';
 import { ServerProfileStore } from '../storage/ServerProfileStore';
+import { appPreferencesStore } from '../storage/AppPreferencesStore';
 import { BatchedDeltaChunk, DeltaBatcher, DeltaStreamKind } from '../feature_chat/stream/DeltaBatcher';
 import { IncrementalMarkdownEngine } from '../feature_chat/markdown/IncrementalMarkdownEngine';
 import { ApprovalQueueItem, PermissionQueueStore } from '../feature_chat/permission/PermissionQueueStore';
@@ -135,6 +136,8 @@ export class AppSessionHost {
   @Trace public loadingSessions: boolean = false;
   @Trace public creatingSession: boolean = false;
   @Trace public deletingServerId: string = '';
+  @Trace public clearingCredential: boolean = false;
+  @Trace public sessionLoadEpoch: number = 0;
 
   @Trace public savedProfiles: ServerProfile[] = [];
   @Trace public activeProfile: ServerProfile | undefined = undefined;
@@ -181,7 +184,6 @@ export class AppSessionHost {
   private activeClient: LanOpenCodeClient | undefined = undefined;
 
   private hostConnectionEpoch: number = 0;
-  private sessionLoadEpoch: number = 0;
   private optimisticMessageSeq: number = 0;
 
   private reconciling: boolean = false;
@@ -214,6 +216,7 @@ export class AppSessionHost {
       this.bindProcessLifecycle(appCtx);
 
       try {
+        await appPreferencesStore.init(appCtx);
         await this.profileStore.init(appCtx);
         this.savedProfiles = await this.profileStore.listProfiles();
         this.initialized = true;
@@ -347,7 +350,7 @@ export class AppSessionHost {
         return false;
       }
 
-      this.markdownEngine.hydrateFromMessages(result.messages);
+      this.markdownEngine.hydrateFromMessages(result.messages, true);
       if (result.endedWithIdle) {
         this.setSessionRunState(trimmedId, 'idle');
       }
@@ -828,6 +831,72 @@ export class AppSessionHost {
   }
 
   /**
+   * 断开当前连接并安全清除当前主机保存在硬件安全区（AssetStoreKit）的鉴权凭据
+   */
+  public async disconnectAndClearCurrentCredential(): Promise<boolean> {
+    if (this.clearingCredential) {
+      return false;
+    }
+    const currentProfile: ServerProfile | undefined = this.activeProfile;
+    if (currentProfile === undefined) {
+      this.disconnectActiveServer();
+      return true;
+    }
+
+    this.clearingCredential = true;
+    try {
+      await this.credentialVault.remove(currentProfile.serverId);
+      if (this.profileStore.isInitialized()) {
+        await this.profileStore.upsertProfile({
+          serverId: currentProfile.serverId,
+          displayName: currentProfile.displayName,
+          baseUrl: currentProfile.baseUrl,
+          directory: currentProfile.directory,
+          apiPrefix: currentProfile.apiPrefix,
+          authScheme: 'none',
+          username: undefined
+        }, false);
+        this.savedProfiles = await this.profileStore.listProfiles();
+      }
+      this.disconnectActiveServer();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this.clearingCredential = false;
+    }
+  }
+
+  /**
+   * 将已保存的指定服务器设为默认（更新最近使用时间戳，冷启动优先重连）
+   */
+  public async setDefaultSavedProfile(serverId: string): Promise<boolean> {
+    if (!this.profileStore.isInitialized() || serverId.trim().length === 0) {
+      return false;
+    }
+    try {
+      await this.profileStore.touchLastConnected(serverId, Date.now());
+      this.savedProfiles = await this.profileStore.listProfiles();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 清理本地内存态错误横幅与未活跃会话视图缓存（不影响 RDB 主机档案与硬件安全区凭据）
+   */
+  public clearTransientViewCache(): void {
+    this.connectionBannerMessage = '';
+    this.sessionListError = '';
+    this.activeSessionError = '';
+    if (this.activeSessionId.length === 0) {
+      this.deltaBatcher.clear();
+      this.markdownEngine.reset();
+    }
+  }
+
+  /**
    * 删除指定已保存主机档案（级联清除 RDB + AssetStoreKit；若为当前活跃主机则同步断连）
    */
   public async deleteSavedProfile(serverId: string): Promise<void> {
@@ -1084,7 +1153,7 @@ export class AppSessionHost {
       }
     }
 
-    // 同步历史消息水合（严格校验 sessionLoadEpoch 防串台）
+    // 同步历史消息水合（严格校验 sessionLoadEpoch 防串台；后台对账不强拉用户已上滑的阅读位置）
     const messageResult: SessionMessagesResultDto | undefined = results[3];
     if (
       messageResult !== undefined &&
@@ -1093,7 +1162,7 @@ export class AppSessionHost {
       this.isCurrentSessionLoadEpoch(activeLoadEpochAtStart)
     ) {
       this.deltaBatcher.clear();
-      this.markdownEngine.hydrateFromMessages(messageResult.messages);
+      this.markdownEngine.hydrateFromMessages(messageResult.messages, false);
       if (messageResult.endedWithIdle) {
         nextStates[activeSidAtStart] = 'idle';
       }

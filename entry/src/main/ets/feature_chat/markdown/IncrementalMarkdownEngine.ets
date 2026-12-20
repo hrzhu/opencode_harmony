@@ -15,6 +15,7 @@ import {
   TranscriptStructureListener,
   UserDeliveryState
 } from './MarkdownModel';
+import { appPreferencesStore } from '../../storage/AppPreferencesStore';
 
 interface CodeFenceOpenInfo {
   markerChar: string;
@@ -118,8 +119,9 @@ export class IncrementalMarkdownEngine {
 
   /**
    * 从已按 time.created 升序排列的历史消息快照水合完整转录列表
+   * @param anchorBottom 是否在本次水合完成后强制锚定到底部（首次打开/切会话为 true，后台断线对账为 false）
    */
-  public hydrateFromMessages(messages: SessionMessageEnvelopeDto[]): void {
+  public hydrateFromMessages(messages: SessionMessageEnvelopeDto[], anchorBottom: boolean = true): void {
     this.suppressNotifications = true;
     try {
       this.blocks = [];
@@ -193,7 +195,9 @@ export class IncrementalMarkdownEngine {
     }
 
     this.emitStructureChange({ kind: 'reset', index: 0, count: this.blocks.length });
-    this.anchorBottomTick++;
+    if (anchorBottom) {
+      this.anchorBottomTick++;
+    }
     this.bumpStreamTick();
   }
 
@@ -688,6 +692,7 @@ export class IncrementalMarkdownEngine {
       Date.now()
     );
     block.rawText = text;
+    block.expanded = appPreferencesStore.reasoningDefaultExpanded;
     block.streaming = streaming;
     block.finalized = !streaming;
     return block;
