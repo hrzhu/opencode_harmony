@@ -4,7 +4,7 @@
 
 > \*\*应用名称\*\*：Opencode Remote（桌面图标名与系统应用名统一）
 
-> \*\*文档状态\*\*：v1.0.7 Phase 3 同步稿（面向 Antigravity AI 编码执行）
+> \*\*文档状态\*\*：v1.0.8 Phase 4 完结同步稿（面向 Antigravity AI 编码执行）
 
 > \*\*移植参考\*\*：`https://github.com/anomalyco/opencode-mobile/tree/android/v0.9.9`
 
@@ -304,7 +304,11 @@ OpencodeRemote/
 
 &#x20;           ├── app/AppSessionHost.ets
 
-&#x20;           ├── storage/ServerProfileStore.ets
+&#x20;           ├── storage/
+
+&#x20;           │   ├── ServerProfileStore.ets
+
+&#x20;           │   └── AppPreferencesStore.ets
 
 &#x20;           ├── navigation/
 
@@ -602,37 +606,55 @@ OpencodeRemote/
 
 
 
-\* \*\*一维扁平化解析（`UnifiedDiffParser`）\*\*：将多文件 `FileDiffItem\[]` 拍平为单一 `DiffRowItem\[]`（`FILE\_HEADER`、`HUNK\_HEADER`、`ADD`、`DELETE`、`CONTEXT`、`META`），禁止双层嵌套列表破坏虚拟化。
+\* \*\*多源数据融合与优雅降级（`UnifiedDiffParser`）\*\*：
 
-\* \*\*性能与折叠保护\*\*：
+&#x20; \* 优先尝试调用 `GET /api/session/:id/diff`（兼容裸数组及 `{ data / diffs / files }` 包裹结构），并与当前会话已水合的 `ToolCard`（`edit` / `write` / `patch` 及 `state.metadata.files` 的 `patch` / `additions` / `deletions`）按归一化路径融合。
 
-&#x20; \* `LazyForEach` 设置 `cachedCount(16)`，双列定宽行号槽（旧行号 | 新行号）+ 等宽代码文本。
+&#x20; \* 若服务端返回 `404/400` 或网络不可用，自动优雅降级为基于会话消息 `ToolCard` 补丁汇总，绝不阻断页面打开；本地已有工具补丁时首屏即刻渲染。
 
-&#x20; \* 点击文件头即时折叠/展开该文件；变更文件大于 8 个时，自动默认折叠超过 200 行的大文件；单文件超过 3000 行截断首屏前 300 行并提供“展开全文”开关（超大文本丢入 `taskpool` 子线程解析防主线程卡顿）。
+&#x20; \* 支持标准 Unified Diff（`@@ -a,b +c,d @@`）、多文件合并补丁及 `before`/`after` 全文降级生成，对空补丁与非标准格式安全兜底展示 `META` 提示。
 
-&#x20; \* 提供“自动换行 / 横向同步滚动”切换：横向模式通过在 `List` 外层包单个 `Scroll(Horizontal)` 实现整页联动平移，禁止在每一行内单独放横向 `Scroll`。
+\* \*\*一维扁平化解析与渲染（`DiffListDataSource` \& `DiffViewer`）\*\*：
+
+&#x20; \* 将多文件 `FileDiffDto\[]` 拍平为单一 `DiffRowItem\[]`（`FILE\_HEADER`、`HUNK\_HEADER`、`ADD`、`DEL`、`CONTEXT`、`META`、`TRUNCATE\_EXPAND`），禁止双层嵌套列表破坏虚拟化。
+
+&#x20; \* `LazyForEach` 设置 `cachedCount(16)`，双列定宽行号槽（旧行号 | 新行号）+ 变更符号列 + 等宽代码文本，配备独立深浅色高对比度语义色资源（`base/dark/element/color.json` 柔和绿/红底与文字）。
+
+&#x20; \* 顶部栏展示返回按钮、会话变更统计胶囊（`N 文件 · +X -Y`）、“全部展开 / 全部折叠”切换与刷新按钮；无代码变更时展示友好空状态引导返回 `ChatPage`。
+
+&#x20; \* 文件头支持按文件名/状态（新建/修改/删除/重命名）点击折叠展开，并提供一键复制单文件 Diff 补丁能力（调用 `pasteboard` 异步真实反馈）；变更文件大于 8 个时自动默认折叠超过 200 行的大文件；单文件超过 3000 行首屏截断前 300 行并提供“展开全文”开关。
+
+&#x20; \* 提供“横向滚动 / 自动换行”切换：横向模式通过外层单个 `Scroll(Horizontal)` 包裹定高 `List` 实现整页联动平移（文件头宽度随视口自适应，确保复制按钮始终首屏可点），禁止在每一行内单独放横向 `Scroll`；主体施加 `constraintSize({ maxWidth: 640 })` 居中适配宽屏/折叠屏。
 
 
 
-\### 5.7 FR-07：设置、局域网排错与本地数据说明（`SettingsPage`）
+\### 5.7 FR-07：设置、服务器管理与局域网排错指南（`SettingsPage`）
 
 
 
-\* \*\*连接状态卡片\*\*：展示当前连接的局域网主机名、私网 URL、SSE 实时连接态，提供“切换主机”和“断开连接”操作。
+\* \*\*连接与多服务器管理\*\*：
 
-\* \*\*内置《局域网连接与排错指南》\*\*：静态内置步骤卡片，涵盖：
+&#x20; \* 展示当前已连接服务器详情（名称、局域网地址、协议前缀、可选默认目录、实时 SSE 连接态双通道胶囊），提供“重新连接”、“切换 / 扫码配对”（跳转 `ConnectPage`）与带轻二次确认的“断开并清除当前凭据”（异步确认清除 `AssetStoreKit` 密钥并更新 RDB 后再断开，防误删）。
 
-&#x20; 1. 电脑端启动命令示例（`opencode serve --hostname 0.0.0.0 --port 4096` / `opencode pair`，注意新版 v2 CLI 已移除 `--mdns` 参数）
+&#x20; \* 若 `ServerProfileStore` 保存了多台局域网主机，列表展示当前已连/默认标识，支持一键切换连接、设为冷启动默认主机与带二次确认的级联删除（同步清除 RDB 与硬件安全区凭据）。
 
-&#x20; 2. 确保手机与电脑处于同一局域网 Wi-Fi 且关闭路由器 AP 隔离
+\* \*\*对话与显示偏好（本地持久化：`AppPreferencesStore`）\*\*：
 
-&#x20; 3. 检查电脑系统防火墙放行 OpenCode 端口（默认 4096）
+&#x20; \* 基于 `@kit.ArkData` `preferences` 持久化最小必要开关：代码块自动换行 / 横向滚动偏好（实时联动 `CodeBlockView`）、默认展开 / 折叠思考块（实时联动 `ReasoningCard`），写盘失败自动回滚开关状态严守异步真实性；提供“清理本地视图缓存”操作与清晰说明。
 
-&#x20; 4. 说明本应用仅允许私网局域网连接、自动拦截公网地址的机制
+\* \*\*内置纯本地《局域网连接与排错检查卡》\*\*：
 
-\* \*\*本地数据说明\*\*：说明所有服务器档案与鉴权凭据仅保存在本机沙箱与硬件安全区，不向外部服务器上传任何数据，卸载应用即彻底清除。
+&#x20; 1. 电脑端启动参数示例（`opencode serve --hostname 0.0.0.0 --port 4096` / `opencode pair`，支持一键复制启动命令）
 
-\* \*\*应用信息\*\*：应用名（`Opencode Remote`）、版本号、开源协议致谢（OpenCode）。
+&#x20; 2. 确认手机与电脑处于同一局域网 Wi-Fi 且关闭路由器 AP 隔离 / 访客网络隔离
+
+&#x20; 3. 检查 Windows / 系统防火墙放行 OpenCode 端口（默认入站 TCP 4096）
+
+&#x20; 4. `Basic Auth` 凭据核对（默认用户名 `opencode` 与 `OPENCODE\_SERVER\_PASSWORD` 或 `opencode pair` 一次性码）
+
+&#x20; 5. 权限与隐私最小化说明：纯局域网直连（`LanAddressGuard` 强拦截公网）、仅 2 个网络权限、零第三方遥测、无云端中转、硬件安全区 `AssetStoreKit` 隔离存储，卸载即彻底清除。
+
+\* \*\*关于信息与宽屏适配\*\*：展示应用名（`Opencode Remote`）、版本号（`v1.0.0`）、系统兼容基线（`API 20 / HarmonyOS 6.0.0`）与 OpenCode 开源致谢；主体施加 `constraintSize({ maxWidth: 640 })` 居中约束。
 
 
 
@@ -728,25 +750,27 @@ Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测�
 
 \* \*\*交付物\*\*：`DeltaBatcher`、`MarkdownModel`、`IncrementalMarkdownEngine`、`TranscriptDataSource`、`MarkdownBlockView`（含 `CodeBlockView`）、`TranscriptListView`、`PermissionQueueStore`、`PermissionApprovalDock`、`ChatPage.ets`。
 
-\* \*\*验收标准\*\*：
+\* \*\*验收标准与实测记录\*\*：
 
-&#x20; \* 高频流式输出无乱码、无闪烁、上滑翻看历史不被强拉回底。
+&#x20; \* 高频流式输出无乱码、无闪烁、上滑翻看历史不被强拉回底；Phase 4 已同步修复“打开会话默认停在顶部”尾差（消除 `scrollToIndex` 与 `scrollEdge` 同帧覆盖冲突，确保首帧水合及 `sessionLoadEpoch` 切换后直接定位底部）。
 
-&#x20; \* 并发触发多条 `permission.asked` 可正常翻页审批；电脑端提前审批后手机端卡片自动消失；前后台切换后消息与审批状态完整对账。
+&#x20; \* 并发触发多条 `permission.asked` / `form.created` 可正常翻页审批；电脑端提前审批后手机端卡片自动消失；前后台切换后消息与审批状态完整对账。
+
+&#x20; \* \*\*验收结论\*\*：Phase 3 真机已验收放行；注：真机未自动触发横屏，`640vp` 居中限宽需在 DevEco Studio Previewer 宽屏/折叠屏尺寸下补测留档。
 
 
 
 \### Phase 4：行级 Diff、设置排错页与质量收口（`feature\_diff` + `DiffPage` + `SettingsPage`）
 
-\* \*\*交付物\*\*：`UnifiedDiffParser`、`DiffListDataSource`、`DiffViewer`、`DiffPage.ets`、`SettingsPage.ets`。
+\* \*\*交付物\*\*：`UnifiedDiffParser`、`DiffListDataSource`、`DiffViewer`、`DiffPage.ets`、`AppPreferencesStore`、`SettingsPage.ets`、`UnifiedDiffParser.test.ets`、既有 32 处异常编译告警清理及 Phase 3 首次打开贴底修补。
 
 \* \*\*验收标准\*\*：
 
-&#x20; \* 500+ 行多文件 Diff 流畅滚动、支持按文件折叠与软换行/横向滚动切换。
+&#x20; \* 多文件与 500+ 行 Diff 流畅滚动、支持按文件折叠、单文件补丁复制、深浅色高对比度配色与自动换行/横向滚动切换。
 
-&#x20; \* 按 `review-harmonyos-design` 完成全页面 UI、深色模式、无障碍与折叠屏展开态自审。
+&#x20; \* 按 `review-harmonyos-design` 完成 `DiffPage`、`SettingsPage` 与 `TranscriptListView` 自审并修复发现项。
 
-&#x20; \* 完成 API 20 兼容性零警告检查、全流程回归测试及真机抓包确认零公网流量。
+&#x20; \* 完成 API 20 兼容性与 `hvigorw` 编译零告警验证、`core\_net` / `entry` 全量 Hypium 单测全绿，并在 DevEco Studio Previewer（含宽屏/折叠屏 `640vp` 限宽）与真机完成最终验收闭环。
 
 
 
@@ -801,4 +825,6 @@ Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测�
 | v1.0.6 | 2026-12-20 | 精简移除客户端 mDNS 局域网自动发现模块（新版 OpenCode v2 `opencode serve` 已移除 `--mdns` 广播能力）：删除 `LanMdnsDiscoverer`，`ConnectPage` 聚焦扫码配对、手动输入与已保存主机档案 | 2.1–2.3、3.1–3.3、5.1、8、10 / `ConnectPage.ets`、`Index.ets`、`PairingQrScanner.ets` | Gemini 4 Neon |
 
 | v1.0.7 | 2026-12-21 | 同步 Phase 3A/3B OpenCode v2 协议与流式对话/审批完整实现：更新 `/prompt`、`/interrupt?resume=true`（含 404 回退）、`/form/:formID/reply`、v2 分页倒序消息与 `content\[]` 结构、`/session/status` 与 `/permission` 400/404 静默降级；补充 v2 SSE 全量事件与思考/正文独立建键防覆盖规则；补充 `REASONING\_BLOCK`、`TOOL\_CARD` 及统一承载 `form.created` 与 `permission.asked` 的底部停靠卡；清理第 5.1 节“与发现”标题残留与第 9 章 `/doc` 导出说明 | 4.1、4.2、5.1、5.4、5.5、9、10 / `core\_model`、`core\_net`、`feature\_chat`、`ChatPage.ets`、`Index.ets` | Gemini 4 Neon |
+
+| v1.0.8 | 2026-12-21 | 完成 Phase 4 最终收口并同步文档：补齐第 5.6 节 `DiffPage`（服务端 `/diff` 与 `ToolCard` 补丁融合、404 优雅降级、一维扁平化虚拟渲染、深浅色 Diff 语义色、横滚/换行切换与单文件复制）与第 5.7 节 `SettingsPage`（当前连接与多主机管理、二次确认清除凭据、`AppPreferencesStore` 本地偏好持久化、纯本地局域网排错检查卡与关于信息）；记录 Phase 3 真机放行结论与 `640vp` 宽屏 Previewer 补测留档说明；修复打开会话默认停顶问题并清理 5 个核心文件 32 处异常编译告警 | 3.2、5.6、5.7、8、10 / `feature\_diff`、`DiffPage.ets`、`SettingsPage.ets`、`AppPreferencesStore.ets`、`TranscriptListView.ets`、`core\_net`、`ServerProfileStore.ets` | Gemini 4 Neon |
 
