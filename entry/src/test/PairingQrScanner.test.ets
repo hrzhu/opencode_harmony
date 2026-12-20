@@ -6,7 +6,8 @@ import {
 import { LanMdnsDiscoverer } from '../main/ets/feature_pair/discovery/LanMdnsDiscoverer';
 import { ServerProfileStore } from '../main/ets/storage/ServerProfileStore';
 import { AppSessionHost } from '../main/ets/app/AppSessionHost';
-import { ServerCredential } from 'core_model';
+import { ServerCredential, SessionDto } from 'core_model';
+import { LanOpenCodeClient } from 'core_net';
 
 export default function pairingQrScannerTest(): void {
   describe('PairingQrScannerTest', () => {
@@ -163,6 +164,26 @@ export default function pairingQrScannerTest(): void {
         rttMs: 5
       });
       expect(htmlResp.length).assertEqual(0);
+    });
+
+    it('unwraps_wrapped_create_session_responses_without_undefined_id', 0, () => {
+      const wrappedData: SessionDto = LanOpenCodeClient.unwrapCreatedSession({
+        data: {
+          id: 'ses_wrapped_001',
+          title: '',
+          time: { created: 1000, updated: 1000 }
+        }
+      });
+      expect(wrappedData.id).assertEqual('ses_wrapped_001');
+
+      const directSession: SessionDto = LanOpenCodeClient.unwrapCreatedSession({
+        id: 'ses_direct_002',
+        title: 'Direct Title',
+        location: { directory: '/repo/demo' },
+        time: { created: 2000, updated: 2000 }
+      });
+      expect(directSession.id).assertEqual('ses_direct_002');
+      expect(directSession.directory).assertEqual('/repo/demo');
     });
   });
 }

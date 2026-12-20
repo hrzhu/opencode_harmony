@@ -36,6 +36,16 @@ import { SseConnectionManager } from '../sse/SseConnectionManager';
 import { HttpHeaderUtils } from './HttpHeaderUtils';
 import { OpenCodeHttpError, RcpRestClient, RestRawResponse } from './RcpRestClient';
 
+interface CreatedSessionWrapperDto {
+  data?: SessionDto;
+  session?: SessionDto;
+  info?: SessionDto;
+}
+
+interface SessionWithAltIdDto {
+  sessionID?: string;
+}
+
 const MAX_TRACKED_PART_WATERMARKS: number = 2048;
 
 /**
@@ -256,11 +266,38 @@ export class LanOpenCodeClient implements IOpenCodeClient {
 
   /**
    * API-03: POST /api/session 创建新会话
+   * 兼容服务端直接返回 SessionDto 或包裹在 { data: SessionDto } / { session: SessionDto } / { info: SessionDto } 中
    */
   public async createSession(request?: CreateSessionRequestDto): Promise<SessionDto> {
     const body: CreateSessionRequestDto = request ?? {};
-    const created: SessionDto = await this.restClient.postJson<SessionDto>('/session', body);
-    return LanOpenCodeClient.normalizeSessionDto(created);
+    const rawPayload: Object = await this.restClient.postJson<Object>('/session', body);
+    return LanOpenCodeClient.unwrapCreatedSession(rawPayload);
+  }
+
+  /**
+   * 纯函数解包 POST /api/session 响应（兼容裸 SessionDto、{ data: ... }、{ session: ... }、{ info: ... }）
+   */
+  public static unwrapCreatedSession(rawPayload: Object): SessionDto {
+    const wrapped: CreatedSessionWrapperDto = rawPayload as CreatedSessionWrapperDto;
+    let candidate: SessionDto = rawPayload as SessionDto;
+    if (wrapped.data !== undefined && typeof wrapped.data.id === 'string' && wrapped.data.id.length > 0) {
+      candidate = wrapped.data;
+    } else if (wrapped.session !== undefined && typeof wrapped.session.id === 'string' && wrapped.session.id.length > 0) {
+      candidate = wrapped.session;
+    } else if (wrapped.info !== undefined && typeof wrapped.info.id === 'string' && wrapped.info.id.length > 0) {
+      candidate = wrapped.info;
+    }
+
+    const normalized: SessionDto = LanOpenCodeClient.normalizeSessionDto(candidate);
+    if (normalized.id.length === 0) {
+      throw new OpenCodeHttpError(
+        200,
+        'POST',
+        '/session',
+        '新建会话响应缺少有效的 session id'
+      );
+    }
+    return normalized;
   }
 
   /**
@@ -776,11 +813,16 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   }
 
   private static normalizeSessionDto(raw: SessionDto): SessionDto {
+    const rawWithSessionId: SessionWithAltIdDto = raw as Object as SessionWithAltIdDto;
+    const resolvedId: string =
+      (typeof raw.id === 'string' && raw.id.trim().length > 0)
+        ? raw.id.trim()
+        : (typeof rawWithSessionId.sessionID === 'string' ? rawWithSessionId.sessionID.trim() : '');
     const resolvedDir: string = raw.location?.directory ?? raw.directory ?? '';
     const safeTime: SessionTimeDto = raw.time ?? { created: 0, updated: 0 };
     const safeTitle: string = typeof raw.title === 'string' ? raw.title : '';
     return {
-      id: raw.id,
+      id: resolvedId,
       projectID: raw.projectID,
       directory: resolvedDir,
       location: raw.location,

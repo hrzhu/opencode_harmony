@@ -94,8 +94,12 @@ struct Index {
   }
 
   private static resolveSessionTitle(session: SessionDto): string {
-    const trimmed: string = session.title !== undefined ? session.title.trim() : '';
-    return trimmed.length > 0 ? trimmed : `会话 ${session.id.slice(0, 8)}`;
+    const trimmed: string = typeof session.title === 'string' ? session.title.trim() : '';
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+    const safeId: string = typeof session.id === 'string' ? session.id.trim() : '';
+    return safeId.length > 0 ? `会话 ${safeId.slice(0, 8)}` : '新建会话';
   }
 
   private static resolveSessionDirectory(session: SessionDto): string {

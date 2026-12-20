@@ -4,7 +4,7 @@
 
 > \*\*应用名称\*\*：Opencode Remote（桌面图标名与系统应用名统一）
 
-> \*\*文档状态\*\*：v1.0.4 联调同步稿（面向 Antigravity AI 编码执行）
+> \*\*文档状态\*\*：v1.0.5 联调同步稿（面向 Antigravity AI 编码执行）
 
 > \*\*移植参考\*\*：`https://github.com/anomalyco/opencode-mobile/tree/android/v0.9.9`
 
@@ -420,7 +420,7 @@ OpencodeRemote/
 
 | API-02 | `GET /api/session` | 拉取会话列表；兼容分页包裹 `{"data": \[...], "cursor": {...}}` 与数组结构，工作区目录兼容 `location.directory ?? directory`，按 `time.updated` 倒序展示 |
 
-| API-03 | `POST /api/session` | 创建新会话（请求体 `{ title?, parentID? }`） |
+| API-03 | `POST /api/session` | 创建新会话（请求体 `{ title?, parentID? }`）；响应兼容裸 `SessionDto` 及 `{ data } / { session } / { info }` 包裹结构 |
 
 | API-04 | `GET /api/session/status` | 批量获取各会话 `idle / busy / retry` 运行态 |
 
@@ -791,4 +791,6 @@ Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测�
 | v1.0.3 | 2026-12-17 | 根据实测 OpenCode v2 `opencode serve` CLI 参数列表，移除已废弃的 `--mdns` 启动参数示例，统一修正应用内排错提示与文档命令为 `opencode serve --hostname 0.0.0.0 --port 4096`，并在 `ConnectPage` mDNS 监听提示中补充未开启广播时的扫码/手动输入引导 | 5.7、10 / `Index.ets`、`ConnectPage.ets`、`SettingsPage.ets` | Gemini 4 Carbon |
 
 | v1.0.4 | 2026-12-17 | 修复 `opencode pair` 扫码配对命中 HTTP 401 问题：将一次性配对码兑换端点由 `POST` 修正为 OpenCode 标准 `GET /auth/connect/:code`（带 `Accept: application/json`，兼容 `/api/auth/connect/:code` 与 `POST` 兜底），并对兑换返回的 `token`/`sessionToken` 自动按 HTTP Basic Auth（用户名 `opencode`）与 Bearer 双方案验真后落盘 | 4.1、10 / `AppSessionHost.ets`、`ConnectPage.ets`、`PairingQrScanner.test.ets` | Gemini 4 Neon |
+
+| v1.0.5 | 2026-12-20 | 修复点击新建会话触发 `cannot read property slice of undefined`：适配 `POST /api/session` 的 `{ data } / { session } / { info }` 包裹响应并加固 `normalizeSessionDto` 与 `Index.resolveSessionTitle` 空值保护 | 4.1、10 / `LanOpenCodeClient.ets`、`Index.ets`、`PairingQrScanner.test.ets` | Gemini 4 Neon |
 
