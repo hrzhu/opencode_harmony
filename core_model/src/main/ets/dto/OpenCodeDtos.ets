@@ -204,6 +204,14 @@ export interface MessageInfoDto {
   cost?: number;
   tokens?: MessageTokensDto;
   error?: MessageErrorDto;
+  /**
+   * 所属回合结束原因（如 OpenCode v2 idle.outcome: succeeded / interrupted / aborted / failed）
+   */
+  outcome?: string;
+  /**
+   * 该助手回复是否被用户中断
+   */
+  interrupted?: boolean;
 }
 
 /**
@@ -352,6 +360,7 @@ export interface RawSessionMessageItemDto {
   content?: RawAssistantContentItemDto[];
   metadata?: RawUserMessageMetadataDto;
   outcome?: string;
+  finish?: string;
   inboxID?: string;
   time?: MessageTimeDto;
   parentID?: string;

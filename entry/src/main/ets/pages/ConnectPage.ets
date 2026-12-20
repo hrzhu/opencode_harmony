@@ -384,19 +384,19 @@ export struct ConnectPage {
             LoadingProgress()
               .width(18)
               .height(18)
-              .color($r('sys.color.brand_font_contrary'))
+              .color($r('sys.color.font_on_primary'))
             Text(this.scanningQr ? '正在打开扫码界面...' : '正在并发探测局域网网卡...')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
-              .fontColor($r('sys.color.brand_font_contrary'))
+              .fontColor($r('sys.color.font_on_primary'))
           } else {
             SymbolGlyph($r('sys.symbol.qrcode'))
               .fontSize(18)
-              .fontColor([$r('sys.color.brand_font_contrary')])
+              .fontColor([$r('sys.color.font_on_primary')])
             Text('扫描配对二维码')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
-              .fontColor($r('sys.color.brand_font_contrary'))
+              .fontColor($r('sys.color.font_on_primary'))
           }
         }
         .justifyContent(FlexAlign.Center)
@@ -659,7 +659,7 @@ export struct ConnectPage {
                 LoadingProgress()
                   .width(18)
                   .height(18)
-                  .color($r('sys.color.brand_font_contrary'))
+                  .color($r('sys.color.font_on_primary'))
               }
               Text(
                 appSessionHost.connecting &&
@@ -670,7 +670,7 @@ export struct ConnectPage {
               )
                 .fontSize(15)
                 .fontWeight(FontWeight.Medium)
-                .fontColor($r('sys.color.brand_font_contrary'))
+                .fontColor($r('sys.color.font_on_primary'))
             }
             .justifyContent(FlexAlign.Center)
           }
@@ -820,7 +820,7 @@ export struct ConnectPage {
                     )
                       .constraintSize({ minWidth: 76, minHeight: 40 })
                       .fontSize(12)
-                      .fontColor($r('sys.color.brand_font_contrary'))
+                      .fontColor($r('sys.color.font_on_primary'))
                       .backgroundColor($r('sys.color.alert'))
                       .enabled(!this.isAnyConnectBusy())
                       .onClick(() => {

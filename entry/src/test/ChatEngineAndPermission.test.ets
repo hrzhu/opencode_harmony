@@ -450,5 +450,68 @@ export default function chatEngineAndPermissionTest(): void {
 
       host.dispose();
     });
+
+    it('markdown_engine_bumps_anchor_bottom_tick_on_hydrate_and_optimistic_send_only', 0, () => {
+      const engine: IncrementalMarkdownEngine = new IncrementalMarkdownEngine();
+      expect(engine.anchorBottomTick).assertEqual(0);
+
+      // 1. 打开历史会话水合完成：触发 anchorBottomTick，驱动列表首帧停留在底部
+      engine.hydrateFromMessages([
+        {
+          info: { id: 'msg_u1', sessionID: 'ses_1', role: 'user', time: { created: 1000 } },
+          parts: [{ id: 'p_u1', sessionID: 'ses_1', messageID: 'msg_u1', type: 'text', text: '历史问题' }]
+        },
+        {
+          info: { id: 'msg_a1', sessionID: 'ses_1', role: 'assistant', time: { created: 2000 } },
+          parts: [{ id: 'p_a1', sessionID: 'ses_1', messageID: 'msg_a1', type: 'text', text: '历史回复' }]
+        }
+      ]);
+      expect(engine.blocks.length).assertEqual(2);
+      expect(engine.anchorBottomTick).assertEqual(1);
+
+      // 2. 流式回复增量与远端消息合入：仅递增 streamTick，不强行触发 anchorBottomTick（尊重用户上滑阅读历史）
+      engine.appendTextDelta('msg_a2', 0, '正在流式回复...');
+      engine.endText('msg_a2', 0);
+      engine.reconcileInboxUserMessage('remote_msg_1', '电脑端发来的消息');
+      expect(engine.anchorBottomTick).assertEqual(1);
+
+      // 3. 本端用户主动发送乐观消息：递增 anchorBottomTick，立即回到最底部
+      engine.appendUserMessage('local_msg_1', '手机端刚发的新问题', 'local_msg_1', 'optimistic');
+      expect(engine.anchorBottomTick).assertEqual(2);
+    });
+
+    it('marks_interrupted_reasoning_and_turn_on_history_hydrate_and_realtime_abort', 0, () => {
+      const historyJson: string = '{' +
+        '"data":[' +
+          '{"id":"idle_int","type":"idle","outcome":"interrupted","time":{"created":3000}},' +
+          '{"id":"asst_int","sessionID":"ses_int","type":"assistant","time":{"created":2000},"content":[' +
+            '{"type":"reasoning","ordinal":0,"text":"正在规划 1500 字 Rust 异步教程结构..."}' +
+          ']},' +
+          '{"id":"user_int","sessionID":"ses_int","type":"user","time":{"created":1000},"text":"写一篇 Rust 异步编程教程"}' +
+        ']' +
+      '}';
+
+      const parsed = LanOpenCodeClient.parseSessionMessagesJson(historyJson, 'ses_int');
+      expect(parsed.messages.length).assertEqual(2);
+      expect(parsed.messages[1].info.interrupted).assertTrue();
+
+      const engine: IncrementalMarkdownEngine = new IncrementalMarkdownEngine();
+      engine.hydrateFromMessages(parsed.messages);
+      expect(engine.blocks.length).assertEqual(3);
+      expect(engine.blocks[1].blockType).assertEqual('REASONING_BLOCK');
+      expect(engine.blocks[1].interrupted).assertTrue();
+      expect(engine.blocks[2].blockType).assertEqual('TURN_INTERRUPTED');
+
+      // 实时思考途中被中断（幂等：重复触发不会插入两条中断提示）
+      engine.reset();
+      engine.appendReasoningDelta('asst_live_2', 0, '分析系统目录权限...');
+      engine.finalizeAllOpenStreams(true);
+      engine.finalizeAllOpenStreams(true);
+      expect(engine.blocks.length).assertEqual(2);
+      expect(engine.blocks[0].blockType).assertEqual('REASONING_BLOCK');
+      expect(engine.blocks[0].interrupted).assertTrue();
+      expect(engine.blocks[0].streaming).assertFalse();
+      expect(engine.blocks[1].blockType).assertEqual('TURN_INTERRUPTED');
+    });
   });
 }

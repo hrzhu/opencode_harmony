@@ -473,6 +473,26 @@ export class LanOpenCodeClient implements IOpenCodeClient {
   }
 
   /**
+   * 判断回合结束 outcome / finish / error 是否代表“被用户主动中断”
+   */
+  public static isInterruptedOutcome(outcome?: string): boolean {
+    if (outcome === undefined || outcome.trim().length === 0) {
+      return false;
+    }
+    const lower: string = outcome.trim().toLowerCase();
+    return (
+      lower === 'interrupted' ||
+      lower === 'aborted' ||
+      lower === 'cancelled' ||
+      lower === 'canceled' ||
+      lower === 'stopped' ||
+      lower.indexOf('interrupt') >= 0 ||
+      lower.indexOf('abort') >= 0 ||
+      lower.indexOf('cancel') >= 0
+    );
+  }
+
+  /**
    * 纯函数归一化 GET /api/session/:id/message 响应：
    * - 兼容数组与 { data, cursor } 分页包裹
    * - 将服务端倒序（desc）重排为按 time.created 升序（asc）
@@ -545,6 +565,15 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         endedWithIdle = true;
         if (typeof raw.outcome === 'string' && raw.outcome.length > 0) {
           latestIdleOutcome = raw.outcome;
+          if (messages.length > 0) {
+            const prevMsg: SessionMessageEnvelopeDto = messages[messages.length - 1];
+            if (prevMsg.info.role === 'assistant') {
+              prevMsg.info.outcome = raw.outcome;
+              if (LanOpenCodeClient.isInterruptedOutcome(raw.outcome)) {
+                prevMsg.info.interrupted = true;
+              }
+            }
+          }
         }
         continue;
       }
@@ -1754,6 +1783,14 @@ export class LanOpenCodeClient implements IOpenCodeClient {
     fallbackSessionId: string,
     indexHint: number
   ): SessionMessageEnvelopeDto | undefined {
+    const legacyInterrupted: boolean =
+      raw.info !== undefined && (
+        raw.info.interrupted === true ||
+        LanOpenCodeClient.isInterruptedOutcome(raw.info.outcome) ||
+        LanOpenCodeClient.isInterruptedOutcome(raw.info.error?.name) ||
+        LanOpenCodeClient.isInterruptedOutcome(raw.outcome) ||
+        LanOpenCodeClient.isInterruptedOutcome(raw.finish)
+      );
     // 1. 兜底兼容旧版 { info, parts } 结构
     if (raw.info !== undefined) {
       const legacyParts: MessagePartDto[] = [];
@@ -1768,8 +1805,26 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         }
         legacyParts.push(LanOpenCodeClient.normalizeSingleLegacyPart(p));
       }
+      const normalizedInfo: MessageInfoDto = legacyInterrupted
+        ? {
+          id: raw.info.id,
+          sessionID: raw.info.sessionID,
+          role: raw.info.role,
+          time: raw.info.time,
+          parentID: raw.info.parentID,
+          modelID: raw.info.modelID,
+          providerID: raw.info.providerID,
+          mode: raw.info.mode,
+          agent: raw.info.agent,
+          cost: raw.info.cost,
+          tokens: raw.info.tokens,
+          error: raw.info.error,
+          outcome: raw.info.outcome ?? raw.outcome ?? raw.finish,
+          interrupted: true
+        }
+        : raw.info;
       return {
-        info: raw.info,
+        info: normalizedInfo,
         parts: legacyParts
       };
     }
@@ -1795,6 +1850,11 @@ export class LanOpenCodeClient implements IOpenCodeClient {
         ? raw.sessionID
         : fallbackSessionId;
 
+    const resolvedOutcome: string | undefined = raw.outcome ?? raw.finish;
+    const isSelfInterrupted: boolean =
+      LanOpenCodeClient.isInterruptedOutcome(resolvedOutcome) ||
+      LanOpenCodeClient.isInterruptedOutcome(raw.error?.name);
+
     const info: MessageInfoDto = {
       id: msgId,
       sessionID: sid,
@@ -1804,7 +1864,9 @@ export class LanOpenCodeClient implements IOpenCodeClient {
       modelID: raw.modelID,
       providerID: raw.providerID,
       agent: raw.agent,
-      error: raw.error
+      error: raw.error,
+      outcome: resolvedOutcome,
+      interrupted: isSelfInterrupted ? true : undefined
     };
 
     if (resolvedRole === 'user') {

@@ -303,7 +303,7 @@ struct Index {
               .constraintSize({ minHeight: 44 })
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
-              .fontColor($r('sys.color.brand_font_contrary'))
+              .fontColor($r('sys.color.font_on_primary'))
               .backgroundColor($r('sys.color.brand'))
               .onClick(() => {
                 appNavigator.pushConnect();
@@ -512,7 +512,7 @@ struct Index {
           Button('去验证', { type: ButtonType.Capsule, stateEffect: true })
             .constraintSize({ minHeight: 40 })
             .fontSize(12)
-            .fontColor($r('sys.color.brand_font_contrary'))
+            .fontColor($r('sys.color.font_on_primary'))
             .backgroundColor($r('sys.color.alert'))
             .onClick(() => {
               appNavigator.pushConnect({
@@ -764,7 +764,7 @@ struct Index {
                   .constraintSize({ minWidth: 160, minHeight: 44 })
                   .fontSize(14)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor($r('sys.color.brand_font_contrary'))
+                  .fontColor($r('sys.color.font_on_primary'))
                   .backgroundColor($r('sys.color.brand'))
                   .enabled(!appSessionHost.creatingSession)
                   .onClick(() => {

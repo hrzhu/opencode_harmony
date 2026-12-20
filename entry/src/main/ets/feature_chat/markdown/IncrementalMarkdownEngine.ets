@@ -77,6 +77,10 @@ export class IncrementalMarkdownEngine {
   @Trace public blocks: MarkdownBlockItem[] = [];
   @Trace public blockCount: number = 0;
   @Trace public streamTick: number = 0;
+  /**
+   * 强制锚定到底部信号（会话历史水合完成或本端用户主动发送消息时递增）
+   */
+  @Trace public anchorBottomTick: number = 0;
 
   private readonly reasoningStreams: Map<string, ReasoningStreamState> = new Map<string, ReasoningStreamState>();
   private readonly textStreams: Map<string, TextStreamState> = new Map<string, TextStreamState>();
@@ -170,6 +174,18 @@ export class IncrementalMarkdownEngine {
             this.upsertToolFromPart(part);
           }
         }
+
+        if (msg.info.interrupted === true) {
+          if (this.blocks.length > 0) {
+            const tailBlock: MarkdownBlockItem = this.blocks[this.blocks.length - 1];
+            if (tailBlock.messageId === msgId && tailBlock.blockType === 'REASONING_BLOCK') {
+              tailBlock.interrupted = true;
+              tailBlock.streaming = false;
+              tailBlock.finalized = true;
+            }
+          }
+          this.appendTurnInterruptedMarker(msgId, createdAt);
+        }
       }
       this.blockCount = this.blocks.length;
     } finally {
@@ -177,6 +193,7 @@ export class IncrementalMarkdownEngine {
     }
 
     this.emitStructureChange({ kind: 'reset', index: 0, count: this.blocks.length });
+    this.anchorBottomTick++;
     this.bumpStreamTick();
   }
 
@@ -220,6 +237,9 @@ export class IncrementalMarkdownEngine {
 
     this.userBlockByInboxId.set(resolvedInboxId, block);
     this.appendBlockToList(block);
+    if (deliveryState === 'optimistic' && !this.suppressNotifications) {
+      this.anchorBottomTick++;
+    }
     this.bumpStreamTick();
     return block;
   }
@@ -410,15 +430,22 @@ export class IncrementalMarkdownEngine {
 
   /**
    * 冻结所有未闭合的流式块（在 session.execution.succeeded / aborted / failed / idle 时调用）
+   * 若 `interrupted === true`，同步标记被中断的思考块并幂等追加回合中断提示块
    */
-  public finalizeAllOpenStreams(): void {
+  public finalizeAllOpenStreams(interrupted: boolean = false): void {
     let changed: boolean = false;
+    let interruptedMessageId: string = '';
+
     this.reasoningStreams.forEach((state: ReasoningStreamState): void => {
       if (!state.finalized) {
         state.finalized = true;
         if (state.block !== undefined) {
           state.block.streaming = false;
           state.block.finalized = true;
+          if (interrupted) {
+            state.block.interrupted = true;
+            interruptedMessageId = state.messageId;
+          }
           state.block.revision++;
           changed = true;
         }
@@ -427,14 +454,58 @@ export class IncrementalMarkdownEngine {
 
     this.textStreams.forEach((state: TextStreamState): void => {
       if (!state.finalized) {
+        if (interrupted) {
+          interruptedMessageId = state.messageId;
+        }
         this.flushTextStreamTailAndFreeze(state);
         changed = true;
       }
     });
 
+    if (interrupted) {
+      if (this.blocks.length > 0) {
+        const tailBlock: MarkdownBlockItem = this.blocks[this.blocks.length - 1];
+        if (tailBlock.blockType === 'REASONING_BLOCK' && !tailBlock.interrupted) {
+          tailBlock.interrupted = true;
+          tailBlock.streaming = false;
+          tailBlock.finalized = true;
+          tailBlock.revision++;
+          changed = true;
+        }
+        if (interruptedMessageId.length === 0 && tailBlock.blockType !== 'USER_MESSAGE') {
+          interruptedMessageId = tailBlock.messageId;
+        }
+      }
+      const targetMsgId: string = interruptedMessageId.length > 0 ? interruptedMessageId : `interrupted_${this.blockSequence}`;
+      if (this.appendTurnInterruptedMarker(targetMsgId)) {
+        changed = true;
+      }
+    }
+
     if (changed) {
       this.bumpStreamTick();
     }
+  }
+
+  private appendTurnInterruptedMarker(messageId: string, createdAt: number = Date.now()): boolean {
+    if (this.blocks.length > 0) {
+      const tail: MarkdownBlockItem = this.blocks[this.blocks.length - 1];
+      if (tail.blockType === 'TURN_INTERRUPTED') {
+        return false;
+      }
+    }
+    const block: MarkdownBlockItem = new MarkdownBlockItem(
+      this.nextBlockId('interrupted'),
+      messageId,
+      `${messageId}:interrupted`,
+      'TURN_INTERRUPTED',
+      createdAt
+    );
+    block.rawText = '已由用户中断生成';
+    block.interrupted = true;
+    block.finalized = true;
+    this.appendBlockToList(block);
+    return true;
   }
 
   /**

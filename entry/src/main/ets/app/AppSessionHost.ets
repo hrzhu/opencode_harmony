@@ -447,7 +447,7 @@ export class AppSessionHost {
       const ok: boolean = await client.abortSession(sessionId);
       if (ok && sessionId === this.activeSessionId) {
         this.deltaBatcher.flushNow();
-        this.markdownEngine.finalizeAllOpenStreams();
+        this.markdownEngine.finalizeAllOpenStreams(true);
         this.setSessionRunState(sessionId, 'idle');
       }
       return ok;
@@ -1164,7 +1164,8 @@ export class AppSessionHost {
     ) {
       this.setSessionRunState(event.sessionId, event.sessionStatus.type);
       if (event.sessionStatus.type === 'idle' && event.sessionId === this.activeSessionId) {
-        this.markdownEngine.finalizeAllOpenStreams();
+        const isInterrupted: boolean = LanOpenCodeClient.isInterruptedOutcome(event.executionOutcome);
+        this.markdownEngine.finalizeAllOpenStreams(isInterrupted);
       }
     } else if (event.kind === 'session.inbox.enqueued') {
       if (

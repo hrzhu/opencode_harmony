@@ -500,6 +500,10 @@ export struct ReasoningCard {
                 .width(14)
                 .height(14)
                 .color($r('sys.color.brand'))
+            } else if (this.block.interrupted) {
+              SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
+                .fontSize(15)
+                .fontColor([$r('sys.color.warning')])
             } else {
               SymbolGlyph($r('sys.symbol.ellipsis_bubble'))
                 .fontSize(15)
@@ -511,10 +515,14 @@ export struct ReasoningCard {
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_primary'))
 
-            Text(this.block.streaming ? '思考中...' : '已完成')
+            Text(this.block.streaming ? '思考中...' : (this.block.interrupted ? '已中断' : '已完成'))
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
-              .fontColor(this.block.streaming ? $r('sys.color.brand') : $r('sys.color.font_secondary'))
+              .fontColor(
+                this.block.streaming
+                  ? $r('sys.color.brand')
+                  : (this.block.interrupted ? $r('sys.color.warning') : $r('sys.color.font_secondary'))
+              )
               .padding({ left: 7, right: 7, top: 2, bottom: 2 })
               .borderRadius(8)
               .backgroundColor($r('sys.color.comp_background_tertiary'))
@@ -544,7 +552,7 @@ export struct ReasoningCard {
           })
           .accessibilityGroup(true)
           .accessibilityText(
-            `思考过程，${this.block.streaming ? '思考中' : '已完成'}，${this.block.expanded ? '点击收起' : '点击展开'}`
+            `思考过程，${this.block.streaming ? '思考中' : (this.block.interrupted ? '已中断' : '已完成')}，${this.block.expanded ? '点击收起' : '点击展开'}`
           )
           .onClick(() => {
             this.toggleExpanded();
@@ -1060,7 +1068,7 @@ export struct MarkdownBlockView {
           Text(this.block.rawText)
             .fontSize(15)
             .lineHeight(22)
-            .fontColor($r('sys.color.brand_font_contrary'))
+            .fontColor($r('sys.color.font_primary'))
             .copyOption(CopyOptions.LocalDevice)
         }
         .constraintSize({ maxWidth: '86%' })
@@ -1071,7 +1079,7 @@ export struct MarkdownBlockView {
           bottomLeft: 16,
           bottomRight: 6
         })
-        .backgroundColor($r('sys.color.brand'))
+        .backgroundColor($r('sys.color.comp_background_tertiary'))
       }
       .width('100%')
 
@@ -1099,6 +1107,20 @@ export struct MarkdownBlockView {
         }
       } else if (this.block.blockType === 'TOOL_CARD') {
         ToolCard({ block: this.block })
+      } else if (this.block.blockType === 'TURN_INTERRUPTED') {
+        Row({ space: 6 }) {
+          SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
+            .fontSize(14)
+            .fontColor([$r('sys.color.warning')])
+          Text(this.block.rawText.length > 0 ? this.block.rawText : '已由用户中断生成')
+            .fontSize(12)
+            .fontColor($r('sys.color.font_secondary'))
+        }
+        .width('100%')
+        .padding({ left: 4, right: 4, top: 2, bottom: 4 })
+        .alignItems(VerticalAlign.Center)
+        .accessibilityGroup(true)
+        .accessibilityText(this.block.rawText.length > 0 ? this.block.rawText : '已由用户中断生成')
       } else if (this.block.blockType === 'CODE_BLOCK') {
         CodeBlockView({ block: this.block })
       } else if (this.block.blockType === 'HEADING') {

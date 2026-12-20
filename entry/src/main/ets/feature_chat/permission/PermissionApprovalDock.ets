@@ -478,7 +478,7 @@ export struct PermissionApprovalDock {
                 Button(submitting ? '提交中...' : '发送', { type: ButtonType.Capsule, stateEffect: true })
                   .constraintSize({ minWidth: 64, minHeight: 40 })
                   .fontSize(13)
-                  .fontColor($r('sys.color.brand_font_contrary'))
+                  .fontColor($r('sys.color.font_on_primary'))
                   .backgroundColor($r('sys.color.brand'))
                   .enabled(!submitting && (this.customInputMap[field.key] ?? '').trim().length > 0)
                   .onClick(() => {
@@ -551,7 +551,7 @@ export struct PermissionApprovalDock {
             .constraintSize({ minHeight: 42 })
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor($r('sys.color.brand_font_contrary'))
+            .fontColor($r('sys.color.font_on_primary'))
             .backgroundColor($r('sys.color.brand'))
             .enabled(!submitting)
             .onClick(() => {
@@ -568,7 +568,7 @@ export struct PermissionApprovalDock {
           .constraintSize({ minHeight: 42 })
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor($r('sys.color.brand_font_contrary'))
+          .fontColor($r('sys.color.font_on_primary'))
           .backgroundColor($r('sys.color.brand'))
           .enabled(!submitting)
           .onClick(() => {
@@ -640,7 +640,7 @@ export struct PermissionApprovalDock {
               .constraintSize({ minHeight: 40 })
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
-              .fontColor($r('sys.color.brand_font_contrary'))
+              .fontColor($r('sys.color.font_on_primary'))
               .backgroundColor(item.highRisk ? $r('sys.color.alert') : $r('sys.color.warning'))
               .enabled(!submitting)
               .onClick(() => {
@@ -687,7 +687,7 @@ export struct PermissionApprovalDock {
             .constraintSize({ minHeight: 42 })
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
-            .fontColor($r('sys.color.brand_font_contrary'))
+            .fontColor($r('sys.color.font_on_primary'))
             .backgroundColor($r('sys.color.brand'))
             .enabled(!submitting)
             .onClick(() => {

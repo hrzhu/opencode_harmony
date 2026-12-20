@@ -7,6 +7,7 @@ export type MarkdownBlockType =
   | 'USER_MESSAGE'
   | 'REASONING_BLOCK'
   | 'TOOL_CARD'
+  | 'TURN_INTERRUPTED'
   | 'HEADING'
   | 'PARAGRAPH'
   | 'QUOTE'
@@ -95,6 +96,7 @@ export class MarkdownBlockItem {
   // REASONING_BLOCK
   @Trace public expanded: boolean = false;
   @Trace public streaming: boolean = false;
+  @Trace public interrupted: boolean = false;
 
   // TOOL_CARD
   @Trace public toolCallId: string = '';

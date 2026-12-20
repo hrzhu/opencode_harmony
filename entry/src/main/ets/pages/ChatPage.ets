@@ -10,7 +10,16 @@ import { TranscriptListView } from '../feature_chat/ui/TranscriptListView';
 import { appNavigator } from '../navigation/AppNavigator';
 import { ChatRouteParam } from '../navigation/RouteNames';
 
-const QUICK_SLASH_COMMANDS: string[] = ['/help', '/compact', '/clear'];
+interface SlashCommandOption {
+  command: string;
+  description: string;
+}
+
+const QUICK_SLASH_COMMANDS: SlashCommandOption[] = [
+  { command: '/compact', description: '压缩当前会话上下文' },
+  { command: '/automation', description: '创建或管理定时自动化' },
+  { command: '/btw', description: '问一个旁支问题，不进入上下文' }
+];
 
 @Builder
 export function ChatPageBuilder(): void {
@@ -105,14 +114,14 @@ export struct ChatPage {
     return trimmedStart.indexOf(' ') < 0 && trimmedStart.indexOf('\n') < 0;
   }
 
-  private getFilteredSlashCommands(): string[] {
+  private getFilteredSlashCommands(): SlashCommandOption[] {
     const prefix: string = this.draftInput.trim().toLowerCase();
     if (prefix.length === 0 || prefix === '/') {
       return QUICK_SLASH_COMMANDS;
     }
-    const matched: string[] = [];
+    const matched: SlashCommandOption[] = [];
     for (let i: number = 0; i < QUICK_SLASH_COMMANDS.length; i++) {
-      if (QUICK_SLASH_COMMANDS[i].startsWith(prefix)) {
+      if (QUICK_SLASH_COMMANDS[i].command.startsWith(prefix)) {
         matched.push(QUICK_SLASH_COMMANDS[i]);
       }
     }
@@ -353,29 +362,83 @@ export struct ChatPage {
   private buildBottomInputBar(): void {
     Column() {
       Column({ space: 8 }) {
-        // `/` 基础斜杠命令快捷补全提示条
+        // `/` 斜杠命令纵向选择列表
         if (this.shouldShowSlashSuggestions() && this.getFilteredSlashCommands().length > 0) {
-          Row({ space: 8 }) {
-            ForEach(
-              this.getFilteredSlashCommands(),
-              (cmd: string) => {
-                Button(cmd, { type: ButtonType.Capsule, stateEffect: true })
-                  .constraintSize({ minHeight: 40 })
-                  .fontSize(12)
-                  .fontFamily('monospace')
-                  .fontColor($r('sys.color.brand'))
-                  .backgroundColor($r('sys.color.comp_background_tertiary'))
-                  .onClick(() => {
-                    this.draftInput = `${cmd} `;
+          Scroll() {
+            Column({ space: 2 }) {
+              ForEach(
+                this.getFilteredSlashCommands(),
+                (item: SlashCommandOption) => {
+                  Row({ space: 12 }) {
+                    Column() {
+                      Text('/')
+                        .fontSize(13)
+                        .fontWeight(FontWeight.Bold)
+                        .fontFamily('monospace')
+                        .fontColor($r('sys.color.font_primary'))
+                    }
+                    .width(24)
+                    .height(24)
+                    .borderRadius(7)
+                    .backgroundColor($r('sys.color.comp_background_tertiary'))
+                    .justifyContent(FlexAlign.Center)
+                    .alignItems(HorizontalAlign.Center)
+
+                    Text(item.command)
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Medium)
+                      .fontFamily('monospace')
+                      .fontColor($r('sys.color.font_primary'))
+
+                    Text(item.description)
+                      .fontSize(13)
+                      .fontColor($r('sys.color.font_secondary'))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+                  }
+                  .width('100%')
+                  .constraintSize({ minHeight: 48 })
+                  .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+                  .borderRadius(10)
+                  .alignItems(VerticalAlign.Center)
+                  .stateStyles({
+                    normal: {
+                      .backgroundColor(Color.Transparent)
+                    },
+                    pressed: {
+                      .backgroundColor($r('sys.color.comp_background_tertiary'))
+                    }
                   })
-              },
-              (cmd: string): string => cmd
-            )
+                  .accessibilityGroup(true)
+                  .accessibilityText(`命令 ${item.command}，${item.description}`)
+                  .onClick(() => {
+                    this.draftInput = `${item.command} `;
+                  })
+                },
+                (item: SlashCommandOption): string => item.command
+              )
+            }
+            .width('100%')
+            .padding({ left: 6, right: 6, top: 6, bottom: 6 })
           }
           .width('100%')
+          .constraintSize({ maxHeight: 220 })
+          .scrollBar(BarState.Auto)
+          .borderRadius(16)
+          .backgroundColor($r('sys.color.comp_background_list_card'))
+          .borderWidth(1)
+          .borderColor($r('sys.color.comp_divider'))
+          .shadow({
+            radius: 14,
+            color: '#2E000000',
+            offsetX: 0,
+            offsetY: 4
+          })
+          .clip(true)
         }
 
-        Row({ space: 8 }) {
+        Row({ space: 6 }) {
           TextArea({
             placeholder: appSessionHost.hasActiveConnection()
               ? '输入消息或 / 命令...'
@@ -383,42 +446,36 @@ export struct ChatPage {
             text: this.draftInput
           })
             .layoutWeight(1)
-            .constraintSize({ minHeight: 42, maxHeight: 120 })
+            .constraintSize({ minHeight: 40, maxHeight: 120 })
             .maxLines(4)
             .fontSize(15)
             .fontColor($r('sys.color.font_primary'))
             .placeholderColor($r('sys.color.font_tertiary'))
-            .backgroundColor($r('sys.color.comp_background_tertiary'))
-            .borderRadius(14)
+            .backgroundColor(Color.Transparent)
+            .padding({ left: 8, right: 4, top: 8, bottom: 8 })
             .accessibilityText('消息输入框，支持多行文本与斜杠命令')
             .enabled(appSessionHost.hasActiveConnection() && !appSessionHost.sendingPrompt)
             .onChange((val: string) => {
               this.draftInput = val;
             })
 
-          // 会话 busy 时提供一键“停止生成”按钮（展示真实“正在停止...”进行态）
+          // 会话 busy 时提供一键“停止生成”图标按钮（展示真实停止进行态）
           if (this.isSessionBusy() || appSessionHost.stoppingSession) {
-            Button({ type: ButtonType.Capsule, stateEffect: true }) {
-              Row({ space: 5 }) {
-                if (appSessionHost.stoppingSession) {
-                  LoadingProgress()
-                    .width(14)
-                    .height(14)
-                    .color($r('sys.color.brand_font_contrary'))
-                  Text('正在停止...')
-                    .fontSize(13)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('sys.color.brand_font_contrary'))
-                } else {
-                  Text(this.draftInput.trim().length > 0 ? '停止' : '停止生成')
-                    .fontSize(13)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('sys.color.brand_font_contrary'))
-                }
+            Button({ type: ButtonType.Normal, stateEffect: true }) {
+              if (appSessionHost.stoppingSession) {
+                LoadingProgress()
+                  .width(16)
+                  .height(16)
+                  .color($r('sys.color.font_on_primary'))
+              } else {
+                SymbolGlyph($r('sys.symbol.square_fill'))
+                  .fontSize(14)
+                  .fontColor([$r('sys.color.font_on_primary')])
               }
-              .padding({ left: 12, right: 12 })
             }
-            .constraintSize({ minWidth: 44, minHeight: 42 })
+            .width(40)
+            .height(40)
+            .borderRadius(12)
             .backgroundColor($r('sys.color.alert'))
             .enabled(!appSessionHost.stoppingSession && appSessionHost.hasActiveConnection())
             .accessibilityText(appSessionHost.stoppingSession ? '正在停止模型生成' : '停止模型生成')
@@ -427,30 +484,32 @@ export struct ChatPage {
             })
           }
 
-          // 发送按钮（未忙时常驻；忙态且用户输入了新内容时并排提供）
+          // 发送消息向上箭头按钮（未忙时常驻；忙态且用户输入了新内容时并排提供）
           if ((!this.isSessionBusy() && !appSessionHost.stoppingSession) || this.draftInput.trim().length > 0) {
-            Button({ type: ButtonType.Capsule, stateEffect: true }) {
-              Row({ space: 5 }) {
-                if (appSessionHost.sendingPrompt) {
-                  LoadingProgress()
-                    .width(14)
-                    .height(14)
-                    .color($r('sys.color.brand_font_contrary'))
-                  Text('发送中')
-                    .fontSize(13)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('sys.color.brand_font_contrary'))
-                } else {
-                  Text('发送')
-                    .fontSize(13)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('sys.color.brand_font_contrary'))
-                }
+            Button({ type: ButtonType.Normal, stateEffect: true }) {
+              if (appSessionHost.sendingPrompt) {
+                LoadingProgress()
+                  .width(16)
+                  .height(16)
+                  .color($r('sys.color.font_on_primary'))
+              } else {
+                SymbolGlyph($r('sys.symbol.arrow_up'))
+                  .fontSize(19)
+                  .fontColor([
+                    (appSessionHost.hasActiveConnection() && this.draftInput.trim().length > 0)
+                      ? $r('sys.color.font_on_primary')
+                      : $r('sys.color.font_tertiary')
+                  ])
               }
-              .padding({ left: 14, right: 14 })
             }
-            .constraintSize({ minWidth: 56, minHeight: 42 })
-            .backgroundColor($r('sys.color.brand'))
+            .width(40)
+            .height(40)
+            .borderRadius(12)
+            .backgroundColor(
+              (appSessionHost.hasActiveConnection() && (this.draftInput.trim().length > 0 || appSessionHost.sendingPrompt))
+                ? $r('sys.color.brand')
+                : $r('sys.color.comp_background_tertiary')
+            )
             .enabled(
               appSessionHost.hasActiveConnection() &&
               !appSessionHost.sendingPrompt &&
@@ -463,6 +522,11 @@ export struct ChatPage {
           }
         }
         .width('100%')
+        .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+        .borderRadius(18)
+        .backgroundColor($r('sys.color.comp_background_list_card'))
+        .borderWidth(1)
+        .borderColor($r('sys.color.comp_divider'))
         .alignItems(VerticalAlign.Bottom)
       }
       .width('100%')
@@ -471,7 +535,7 @@ export struct ChatPage {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Center)
-    .backgroundColor($r('sys.color.comp_background_list_card'))
+    .backgroundColor($r('sys.color.background_secondary'))
     .border({
       width: { top: 1 },
       color: $r('sys.color.comp_divider')
