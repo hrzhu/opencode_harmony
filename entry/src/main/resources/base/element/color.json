@@ -3,6 +3,58 @@
     {
       "name": "start_window_background",
       "value": "#FFFFFF"
+    },
+    {
+      "name": "diff_surface_bg",
+      "value": "#F8FAFC"
+    },
+    {
+      "name": "diff_gutter_bg",
+      "value": "#F1F5F9"
+    },
+    {
+      "name": "diff_gutter_text",
+      "value": "#64748B"
+    },
+    {
+      "name": "diff_hunk_bg",
+      "value": "#EAF2FF"
+    },
+    {
+      "name": "diff_hunk_text",
+      "value": "#1D4ED8"
+    },
+    {
+      "name": "diff_add_bg",
+      "value": "#E6F6EC"
+    },
+    {
+      "name": "diff_add_gutter_bg",
+      "value": "#D1F0DC"
+    },
+    {
+      "name": "diff_add_text",
+      "value": "#116329"
+    },
+    {
+      "name": "diff_del_bg",
+      "value": "#FDECEC"
+    },
+    {
+      "name": "diff_del_gutter_bg",
+      "value": "#FAD7D7"
+    },
+    {
+      "name": "diff_del_text",
+      "value": "#B42318"
+    },
+    {
+      "name": "diff_meta_bg",
+      "value": "#F3F4F6"
+    },
+    {
+      "name": "diff_meta_text",
+      "value": "#4B5563"
     }
   ]
 }

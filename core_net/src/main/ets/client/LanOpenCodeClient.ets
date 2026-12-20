@@ -61,6 +61,12 @@ import { OpenCodeHttpError, RcpRestClient, RestRawResponse } from './RcpRestClie
 const LOG_DOMAIN: number = 0x0001;
 const LOG_TAG: string = 'LanOpenCodeClient';
 
+interface FileDiffListWrapperDto {
+  data?: FileDiffDto[];
+  diffs?: FileDiffDto[];
+  files?: FileDiffDto[];
+}
+
 interface CreatedSessionWrapperDto {
   data?: SessionDto;
   session?: SessionDto;
@@ -689,16 +695,34 @@ export class LanOpenCodeClient implements IOpenCodeClient {
 
   /**
    * API-08: GET /api/session/:id/diff 获取会话代码变更列表
+   * 兼容裸数组及 { data / diffs / files } 包裹结构
    */
   public async getSessionDiff(sessionId: string): Promise<FileDiffDto[]> {
     const encodedId: string = encodeURIComponent(sessionId);
-    const diffs: FileDiffDto[] = await this.executeGetJson<FileDiffDto[]>(`/session/${encodedId}/diff`);
+    const rawPayload: Object = await this.executeGetJson<Object>(`/session/${encodedId}/diff`);
+    let diffs: FileDiffDto[] = [];
+    if (Array.isArray(rawPayload)) {
+      diffs = rawPayload as FileDiffDto[];
+    } else {
+      const wrapper: FileDiffListWrapperDto = rawPayload as FileDiffListWrapperDto;
+      if (wrapper.data !== undefined && Array.isArray(wrapper.data)) {
+        diffs = wrapper.data;
+      } else if (wrapper.diffs !== undefined && Array.isArray(wrapper.diffs)) {
+        diffs = wrapper.diffs;
+      } else if (wrapper.files !== undefined && Array.isArray(wrapper.files)) {
+        diffs = wrapper.files;
+      }
+    }
+
     const normalized: FileDiffDto[] = [];
     for (let i: number = 0; i < diffs.length; i++) {
       const item: FileDiffDto = diffs[i];
       const fileName: string = (item.file !== undefined && item.file.length > 0)
         ? item.file
         : (item.path ?? '');
+      if (fileName.trim().length === 0) {
+        continue;
+      }
       normalized.push({
         file: fileName,
         path: item.path ?? fileName,
