@@ -4,7 +4,7 @@
 
 > \*\*应用名称\*\*：Opencode Remote（桌面图标名与系统应用名统一）
 
-> \*\*文档状态\*\*：v1.0.8 Phase 4 完结同步稿（面向 Antigravity AI 编码执行）
+> \*\*文档状态\*\*：v1.0.9 会话级模型切换增强同步稿（面向 Antigravity AI 编码执行）
 
 > \*\*移植参考\*\*：`https://github.com/anomalyco/opencode-mobile/tree/android/v0.9.9`
 
@@ -336,7 +336,9 @@ OpencodeRemote/
 
 &#x20;           │   │   ├── MarkdownBlockView.ets
 
-&#x20;           │   │   └── TranscriptListView.ets
+&#x20;           │   │   ├── TranscriptListView.ets
+
+&#x20;           │   │   └── ModelPickerSheet.ets
 
 &#x20;           │   └── permission/
 
@@ -440,6 +442,10 @@ OpencodeRemote/
 
 | API-11 | `GET /auth/connect/:code` | 一次性 `opencode pair` 配对码兑换（请求头 `Accept: application/json`，优先根路径 `/auth/connect/:code`，兼容 `/api/auth/connect/:code` 与 `POST` 兜底）；返回 `token` / `sessionToken` 后依次校验 Basic Auth（用户名 `opencode`）与 Bearer 鉴权方案 |
 
+| API-12 | `GET /api/model` | 拉取当前工作区可用模型列表：存在会话 `workspaceDirectory` 时附加 `?location\[directory]=<encodeURIComponent(workspaceDirectory)>`，无目录时不强传 query 参数；兼容 `data\[]` 包裹与裸数组，过滤 `enabled === false`，映射 `id`、`modelID`、`providerID`、`name`、`enabled`、`status`（`active` / `beta`）、`limit?.context` 与 `variants\[]` |
+
+| API-13 | `POST /api/session/:id/model` | 切换当前会话使用的模型（`Content-Type: application/json`，请求体 `{"model": {"id": "<model.id>", "providerID": "<model.providerID>"}}`）；失败时严格保留原已选模型并在面板内展示内联错误，严禁伪成功 |
+
 
 
 \### 4.2 SSE 流式传输、UTF-8 跨分片与重连机制
@@ -462,7 +468,7 @@ OpencodeRemote/
 
 &#x20;  \* 同时兼容实测 `/api/event`（`{ id, created, type, location?, data, durable? }`）、旧版 `/event`（`{ type, properties }`）与 `/api/global/event`（`{ directory, payload }`）包裹结构，载荷字段按 `raw.data ?? raw.properties ?? raw.payload` 优先级提取。
 
-&#x20;  \* \*\*OpenCode v2 实测完整事件归一化\*\*：覆盖 `session.reasoning.*`（`started` / `delta` / `ended`）、`session.text.*`（`started` / `delta` / `ended`）、`session.tool.*`（`input.started` / `called` / `progress` / `success` / `error`）、`session.execution.*`（`started` / `succeeded` / `aborted` / `failed`）、`session.step.*`、`session.inbox.enqueued`、`form.created` / `form.replied`，并兼容旧版 `message.part.delta` / `message.part.updated`（长度差分兜底）与 `permission.asked` / `permission.replied`；静默忽略后台元数据事件（如 `agent.*`、`model.*`、`session.usage.updated`）。
+&#x20;  \* \*\*OpenCode v2 实测完整事件归一化\*\*：覆盖 `session.reasoning.*`（`started` / `delta` / `ended`）、`session.text.*`（`started` / `delta` / `ended`）、`session.tool.*`（`input.started` / `called` / `progress` / `success` / `error`）、`session.execution.*`（`started` / `succeeded` / `aborted` / `failed`）、`session.step.*`、`session.inbox.enqueued`、`session.model.selected`（由静默忽略升级为多端实时同步：电脑端网页/TUI 切换模型后，手机端自动更新对应会话的模型显示名与选中态）、`form.created` / `form.replied`，并兼容旧版 `message.part.delta` / `message.part.updated`（长度差分兜底）与 `permission.asked` / `permission.replied`；静默忽略后台元数据事件（如 `agent.*`、`model.*`、`session.usage.updated`）。
 
 &#x20;  \* \*\*思考/正文独立建键防时序覆盖规则\*\*：流式合帧与增量引擎强制将思考通道（`${messageId}:reasoning:${ordinal}`）与正文通道（`${messageId}:text:${ordinal}`）完全独立建键；即使实测中 `session.reasoning.ended` 晚于 `session.text.started` 及多条 `session.text.delta` 到达，也仅校准并冻结对应思考块，绝不覆盖或清空正在流式输出的正文块；空白或加密思考内容直接跳过不生成空块。
 
@@ -580,7 +586,7 @@ OpencodeRemote/
 
 &#x20; \* \*\*智能贴底滚动\*\*：在底部时随 `streamTick` 无动画贴底；用户手指向上滑动离开最后 2 块立即解锁贴底，不再强行拉回底部，并在右下角浮现“回到底部”悬浮按钮（点击平滑回底并重新锁底）。
 
-\* \*\*底部输入栏\*\*：支持多行文本与 `/` 基础斜杠命令输入；发送时乐观插入用户气泡（待 `session.inbox.enqueued` 按 `inboxID` 幂等确认），发送按钮展示真实发送中态；会话处于 `busy` 时提供一键“停止生成”按钮触发 `POST /api/session/:id/interrupt?resume=true`（404 回退 `/abort`），展示真实“正在停止...”进行态，失败时内联提示可恢复。
+\* \*\*底部输入栏与会话级模型切换（`ModelPickerSheet`）\*\*：支持多行文本与 `/` 基础斜杠命令输入；发送时乐观插入用户气泡（待 `session.inbox.enqueued` 按 `inboxID` 幂等确认），发送按钮展示真实发送中态；会话处于 `busy` 时提供一键“停止生成”按钮触发 `POST /api/session/:id/interrupt?resume=true`（404 回退 `/abort`），展示真实“正在停止...”进行态，失败时内联提示可恢复。输入栏正上方提供紧凑模型切换胶囊（展示当前会话模型 `name`，未获取到时显示“选择模型”），点击通过 API 20 兼容 `bindSheet` 打开底部半模态 `ModelPickerSheet`：按 `providerID` 分组清晰呈现可用模型（过滤 `enabled: false`）、上下文长度（如 `200K` / `1M`）、`beta` 轻标签与 `variants` 摘要；当前选中项高亮并显示勾选图标，点击其他模型进入真实“切换中...”禁用防连点态，服务端确认成功后自动更新胶囊并收起面板，失败时留在面板内展示内联错误可重试；内置手动刷新、加载中/空列表态、深浅色语义色、宽屏 `640vp` 限宽居中与图标按钮 `accessibilityText`，并通过 SSE `session.model.selected` 实现手机端与电脑端实时同步。
 
 
 
@@ -827,4 +833,6 @@ Antigravity 应严格按以下 4 个阶段顺序推进，每阶段完成自测�
 | v1.0.7 | 2026-12-21 | 同步 Phase 3A/3B OpenCode v2 协议与流式对话/审批完整实现：更新 `/prompt`、`/interrupt?resume=true`（含 404 回退）、`/form/:formID/reply`、v2 分页倒序消息与 `content\[]` 结构、`/session/status` 与 `/permission` 400/404 静默降级；补充 v2 SSE 全量事件与思考/正文独立建键防覆盖规则；补充 `REASONING\_BLOCK`、`TOOL\_CARD` 及统一承载 `form.created` 与 `permission.asked` 的底部停靠卡；清理第 5.1 节“与发现”标题残留与第 9 章 `/doc` 导出说明 | 4.1、4.2、5.1、5.4、5.5、9、10 / `core\_model`、`core\_net`、`feature\_chat`、`ChatPage.ets`、`Index.ets` | Gemini 4 Neon |
 
 | v1.0.8 | 2026-12-21 | 完成 Phase 4 最终收口并同步文档：补齐第 5.6 节 `DiffPage`（服务端 `/diff` 与 `ToolCard` 补丁融合、404 优雅降级、一维扁平化虚拟渲染、深浅色 Diff 语义色、横滚/换行切换与单文件复制）与第 5.7 节 `SettingsPage`（当前连接与多主机管理、二次确认清除凭据、`AppPreferencesStore` 本地偏好持久化、纯本地局域网排错检查卡与关于信息）；记录 Phase 3 真机放行结论与 `640vp` 宽屏 Previewer 补测留档说明；修复打开会话默认停顶问题并清理 5 个核心文件 32 处异常编译告警 | 3.2、5.6、5.7、8、10 / `feature\_diff`、`DiffPage.ets`、`SettingsPage.ets`、`AppPreferencesStore.ets`、`TranscriptListView.ets`、`core\_net`、`ServerProfileStore.ets` | Gemini 4 Neon |
+
+| v1.0.9 | 2026-12-21 | 为 `ChatPage` 增加会话级模型切换增强能力：新增 `GET /api/model`（按 `location\[directory]` 查询并过滤 `enabled: false`，映射 `limit.context` / `status` / `variants`）与 `POST /api/session/:id/model`；将 SSE `session.model.selected` 从静默忽略升级为多端实时同步；新增 ArkUI V2 `ModelPickerSheet` 底部半模态选择面板与 `ChatPage` 紧凑模型胶囊（含异步防连点切换、失败保留原模型内联重试、手动刷新、深浅色与 `640vp` 居中适配及无障碍文案），并补齐 `core\_net` / `entry` Hypium 单元测试 | 3.2、4.1、4.2、5.4、10 / `core\_model`、`core\_net`、`AppSessionHost.ets`、`ModelPickerSheet.ets`、`ChatPage.ets` | Gemini Neon |
 
