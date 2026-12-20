@@ -1,11 +1,11 @@
 import {
-  PermissionRequestDto,
   ServerProfile,
   SessionDto,
   SessionRunState,
   SseConnectionState
 } from 'core_model';
 import { appSessionHost } from '../app/AppSessionHost';
+import { ApprovalQueueItem } from '../feature_chat/permission/PermissionQueueStore';
 import { appNavigator } from '../navigation/AppNavigator';
 
 /**
@@ -71,23 +71,24 @@ struct Index {
   }
 
   private handleJumpToPendingPermission(): void {
-    const topPerm: PermissionRequestDto | undefined = appSessionHost.getTopPendingPermission();
-    if (topPerm === undefined) {
+    const topItem: ApprovalQueueItem | undefined = appSessionHost.permissionQueue.getTopItem();
+    if (topItem === undefined) {
       return;
     }
-    let matchedTitle: string = '待审批会话';
+    appSessionHost.permissionQueue.selectById(topItem.id);
+    let matchedTitle: string = topItem.kind === 'form' ? '待确认会话' : '待审批会话';
     let matchedDir: string = '';
     for (let i: number = 0; i < appSessionHost.sessions.length; i++) {
       const item: SessionDto = appSessionHost.sessions[i];
-      if (item.id === topPerm.sessionID) {
+      if (item.id === topItem.sessionId) {
         matchedTitle = Index.resolveSessionTitle(item);
         matchedDir = Index.resolveSessionDirectory(item);
         break;
       }
     }
-    appSessionHost.nextSessionLoadEpoch(topPerm.sessionID);
+    appSessionHost.nextSessionLoadEpoch(topItem.sessionId);
     appNavigator.openChat({
-      sessionId: topPerm.sessionID,
+      sessionId: topItem.sessionId,
       title: matchedTitle,
       directory: matchedDir
     });
@@ -537,17 +538,44 @@ struct Index {
 
   @Builder
   private buildPendingPermissionAlertBar(): void {
-    if (appSessionHost.pendingPermissionCount > 0) {
+    if (appSessionHost.permissionQueue.totalCount > 0 && appSessionHost.permissionQueue.getTopItem() !== undefined) {
       Row({ space: 10 }) {
-        SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
+        SymbolGlyph(
+          (appSessionHost.permissionQueue.getTopItem() as ApprovalQueueItem).highRisk
+            ? $r('sys.symbol.exclamationmark_triangle')
+            : $r('sys.symbol.ai_edit')
+        )
           .fontSize(18)
-          .fontColor([$r('sys.color.warning')])
+          .fontColor([
+            (appSessionHost.permissionQueue.getTopItem() as ApprovalQueueItem).highRisk
+              ? $r('sys.color.alert')
+              : $r('sys.color.warning')
+          ])
 
-        Text(`有 ${appSessionHost.pendingPermissionCount} 项工具权限请求等待审批`)
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('sys.color.font_primary'))
-          .layoutWeight(1)
+        Column({ space: 2 }) {
+          Text(
+            `有 ${appSessionHost.permissionQueue.totalCount} 项待处理${
+              (appSessionHost.permissionQueue.getTopItem() as ApprovalQueueItem).kind === 'form'
+                ? '交互表单 / 审批'
+                : '工具权限审批'
+            }`
+          )
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+
+          Text((appSessionHost.permissionQueue.getTopItem() as ApprovalQueueItem).title)
+            .fontSize(12)
+            .fontColor($r('sys.color.font_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
 
         Text('前往处理')
           .fontSize(13)
@@ -559,14 +587,32 @@ struct Index {
           .fontColor([$r('sys.color.brand')])
       }
       .width('100%')
-      .constraintSize({ minHeight: 44 })
+      .constraintSize({ minHeight: 48 })
       .padding({ left: 14, right: 14, top: 10, bottom: 10 })
       .borderRadius(14)
       .backgroundColor($r('sys.color.comp_background_list_card'))
-      .borderWidth(1)
-      .borderColor($r('sys.color.warning'))
+      .borderWidth(
+        (appSessionHost.permissionQueue.getTopItem() as ApprovalQueueItem).highRisk ? 1.5 : 1
+      )
+      .borderColor(
+        (appSessionHost.permissionQueue.getTopItem() as ApprovalQueueItem).highRisk
+          ? $r('sys.color.alert')
+          : $r('sys.color.warning')
+      )
+      .stateStyles({
+        normal: {
+          .opacity(1)
+        },
+        pressed: {
+          .opacity(0.75)
+        }
+      })
       .accessibilityGroup(true)
-      .accessibilityText(`有 ${appSessionHost.pendingPermissionCount} 项工具权限请求等待审批，点击前往对应会话处理`)
+      .accessibilityText(
+        `有 ${appSessionHost.permissionQueue.totalCount} 项待处理表单或权限请求：${
+          (appSessionHost.permissionQueue.getTopItem() as ApprovalQueueItem).title
+        }，点击前往对应会话处理`
+      )
       .onClick(() => {
         this.handleJumpToPendingPermission();
       })
