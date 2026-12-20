@@ -4,10 +4,13 @@ import {
   DEFAULT_API_PREFIX,
   DEFAULT_BASIC_AUTH_USERNAME,
   NormalizedSseEvent,
+  PermissionDecision,
   PermissionRequestDto,
+  PromptAsyncOptionsDto,
   ServerCredential,
   ServerProfile,
   SessionDto,
+  SessionMessagesResultDto,
   SessionRunState,
   SessionStatusDto,
   SseConnectionState,
@@ -19,10 +22,14 @@ import {
   LanOpenCodeClient,
   LanProbeSummary,
   LanProbeWinner,
+  OpenCodeHttpError,
   RcpRestClient,
   RestRawResponse
 } from 'core_net';
 import { ServerProfileStore } from '../storage/ServerProfileStore';
+import { BatchedDeltaChunk, DeltaBatcher, DeltaStreamKind } from '../feature_chat/stream/DeltaBatcher';
+import { IncrementalMarkdownEngine } from '../feature_chat/markdown/IncrementalMarkdownEngine';
+import { ApprovalQueueItem, PermissionQueueStore } from '../feature_chat/permission/PermissionQueueStore';
 
 const RECONCILE_DEBOUNCE_MS: number = 200;
 
@@ -136,14 +143,35 @@ export class AppSessionHost {
   @Trace public sessions: SessionDto[] = [];
   @Trace public sessionRunStates: Record<string, SessionRunState> = {};
   @Trace public activeSessionId: string = '';
+  @Trace public activeSessionTitle: string = '';
+  @Trace public activeSessionDirectory: string = '';
+
+  // Phase 3A 对话加载、发送、停止与当前步元信息（供 Phase 3B ChatPage 消费）
+  @Trace public loadingMessages: boolean = false;
+  @Trace public sendingPrompt: boolean = false;
+  @Trace public stoppingSession: boolean = false;
+  @Trace public activeSessionError: string = '';
+  @Trace public activeStepAgent: string = '';
+  @Trace public activeStepModel: string = '';
 
   @Trace public connectionBannerMessage: string = '';
   @Trace public sessionListError: string = '';
 
-  // 预留跨会话权限审批提醒条状态（Phase 3 PermissionQueueStore 可直接消费并复用）
+  // 跨会话权限/表单审批提醒条兼容视图（由 permissionQueue 统一驱动，兼容既有 Index.ets）
   @Trace public pendingPermissions: PermissionRequestDto[] = [];
   @Trace public pendingPermissionCount: number = 0;
 
+  /**
+   * 块级增量 Markdown 引擎（@ObservedV2，供 Phase 3B TranscriptListView / TranscriptDataSource 直接绑定）
+   */
+  public readonly markdownEngine: IncrementalMarkdownEngine = new IncrementalMarkdownEngine();
+
+  /**
+   * 统一并发审批与交互表单队列 Store（@ObservedV2，供 Phase 3B PermissionApprovalDock 直接绑定）
+   */
+  public readonly permissionQueue: PermissionQueueStore = new PermissionQueueStore();
+
+  private readonly deltaBatcher: DeltaBatcher;
   private readonly credentialVault: CredentialVault = new CredentialVault();
   private readonly profileStore: ServerProfileStore;
   private readonly prober: LanEndpointProber = new LanEndpointProber();
@@ -154,6 +182,7 @@ export class AppSessionHost {
 
   private hostConnectionEpoch: number = 0;
   private sessionLoadEpoch: number = 0;
+  private optimisticMessageSeq: number = 0;
 
   private reconciling: boolean = false;
   private reconcileQueuedAfterInFlight: boolean = false;
@@ -166,6 +195,9 @@ export class AppSessionHost {
 
   constructor() {
     this.profileStore = new ServerProfileStore(this.credentialVault);
+    this.deltaBatcher = new DeltaBatcher((chunks: BatchedDeltaChunk[]): void => {
+      this.applyBatchedDeltas(chunks);
+    });
   }
 
   /**
@@ -263,10 +295,225 @@ export class AppSessionHost {
   }
 
   /**
-   * 获取首条待审批权限请求（供首页顶部跨会话提醒条一键跳转）
+   * 获取首条待审批权限/表单请求（供首页顶部跨会话提醒条一键跳转）
    */
   public getTopPendingPermission(): PermissionRequestDto | undefined {
+    const topItem: ApprovalQueueItem | undefined = this.permissionQueue.getTopItem();
+    if (topItem !== undefined) {
+      return topItem.toLegacyPermissionView();
+    }
     return this.pendingPermissions.length > 0 ? this.pendingPermissions[0] : undefined;
+  }
+
+  /**
+   * 仅用于本地单元测试注入模拟客户端（不触达真实网络）
+   */
+  public attachClientForTesting(client: LanOpenCodeClient | undefined): void {
+    this.hostConnectionEpoch++;
+    this.activeClient = client;
+  }
+
+  /**
+   * 打开并水合指定会话历史消息（严格校验 sessionLoadEpoch 防止快速切会话串台）
+   */
+  public async openSession(sessionId: string, title?: string, directory?: string): Promise<boolean> {
+    const trimmedId: string = sessionId.trim();
+    if (trimmedId.length === 0) {
+      return false;
+    }
+
+    const epoch: number = this.nextSessionLoadEpoch(trimmedId);
+    const connEpoch: number = this.hostConnectionEpoch;
+
+    this.deltaBatcher.clear();
+    this.markdownEngine.reset();
+    this.activeSessionError = '';
+    this.activeStepAgent = '';
+    this.activeStepModel = '';
+    this.activeSessionTitle = title !== undefined ? title.trim() : this.resolveKnownSessionTitle(trimmedId);
+    this.activeSessionDirectory = directory !== undefined ? directory.trim() : this.resolveKnownSessionDirectory(trimmedId);
+
+    const client: LanOpenCodeClient | undefined = this.activeClient;
+    if (client === undefined) {
+      this.activeSessionError = '当前未连接任何 OpenCode 局域网主机';
+      return false;
+    }
+
+    this.loadingMessages = true;
+    try {
+      const result: SessionMessagesResultDto = await client.getSessionMessagesWithMeta(trimmedId);
+      if (!this.isCurrentSessionLoadEpoch(epoch) || connEpoch !== this.hostConnectionEpoch) {
+        // 用户已快速切换到其他会话或断连，静默丢弃过期响应防串台
+        return false;
+      }
+
+      this.markdownEngine.hydrateFromMessages(result.messages);
+      if (result.endedWithIdle) {
+        this.setSessionRunState(trimmedId, 'idle');
+      }
+      return true;
+    } catch (err) {
+      if (this.isCurrentSessionLoadEpoch(epoch) && connEpoch === this.hostConnectionEpoch) {
+        this.activeSessionError = err instanceof Error ? err.message : '加载会话历史消息失败';
+      }
+      return false;
+    } finally {
+      if (this.isCurrentSessionLoadEpoch(epoch) && connEpoch === this.hostConnectionEpoch) {
+        this.loadingMessages = false;
+      }
+    }
+  }
+
+  /**
+   * 离开当前对话页时清理流式缓冲与会话纪元（保留全局会话列表与跨会话审批队列）
+   */
+  public leaveActiveSession(): void {
+    this.deltaBatcher.clear();
+    this.sessionLoadEpoch++;
+    this.activeSessionId = '';
+    this.activeSessionTitle = '';
+    this.activeSessionDirectory = '';
+    this.activeSessionError = '';
+    this.loadingMessages = false;
+    this.stoppingSession = false;
+    this.sendingPrompt = false;
+  }
+
+  /**
+   * 发送用户消息（乐观插入用户气泡，按 clientMsgId / inboxID 幂等去重；走 v2 /prompt 并保留 404 回退）
+   */
+  public async sendPrompt(text: string, options?: PromptAsyncOptionsDto): Promise<boolean> {
+    const client: LanOpenCodeClient | undefined = this.activeClient;
+    const sessionId: string = this.activeSessionId;
+    const trimmed: string = text.trim();
+    if (client === undefined || sessionId.length === 0 || trimmed.length === 0) {
+      return false;
+    }
+    if (this.sendingPrompt) {
+      return false;
+    }
+
+    const epoch: number = this.sessionLoadEpoch;
+    const connEpoch: number = this.hostConnectionEpoch;
+    const clientMsgId: string =
+      (options?.messageID !== undefined && options.messageID.trim().length > 0)
+        ? options.messageID.trim()
+        : this.generateClientMessageId();
+
+    this.sendingPrompt = true;
+    this.activeSessionError = '';
+
+    // 先同步刷出未落盘的旧流式文本，再乐观插入用户消息（后续 session.inbox.enqueued 按 inboxID 幂等合并）
+    this.deltaBatcher.flushNow();
+    this.markdownEngine.appendUserMessage(clientMsgId, trimmed, clientMsgId, 'optimistic');
+
+    const mergedOptions: PromptAsyncOptionsDto = {
+      messageID: clientMsgId,
+      model: options?.model,
+      agent: options?.agent,
+      noReply: options?.noReply,
+      system: options?.system
+    };
+
+    try {
+      await client.promptAsync(sessionId, trimmed, mergedOptions);
+      if (this.isCurrentSessionLoadEpoch(epoch) && connEpoch === this.hostConnectionEpoch) {
+        this.setSessionRunState(sessionId, 'busy');
+      }
+      return true;
+    } catch (err) {
+      if (this.isCurrentSessionLoadEpoch(epoch) && connEpoch === this.hostConnectionEpoch) {
+        this.activeSessionError = err instanceof Error ? err.message : '发送消息失败';
+      }
+      return false;
+    } finally {
+      this.sendingPrompt = false;
+    }
+  }
+
+  /**
+   * 中断当前活跃会话的生成任务（真实停止中态 + v2 POST /api/session/:id/interrupt?resume=true 及 404 回退）
+   */
+  public async stopActiveSession(): Promise<boolean> {
+    const client: LanOpenCodeClient | undefined = this.activeClient;
+    const sessionId: string = this.activeSessionId;
+    if (client === undefined || sessionId.length === 0 || this.stoppingSession) {
+      return false;
+    }
+
+    this.stoppingSession = true;
+    this.activeSessionError = '';
+    try {
+      const ok: boolean = await client.abortSession(sessionId);
+      if (ok && sessionId === this.activeSessionId) {
+        this.deltaBatcher.flushNow();
+        this.markdownEngine.finalizeAllOpenStreams();
+        this.setSessionRunState(sessionId, 'idle');
+      }
+      return ok;
+    } catch (err) {
+      this.activeSessionError = err instanceof Error ? err.message : '中断生成失败';
+      return false;
+    } finally {
+      this.stoppingSession = false;
+    }
+  }
+
+  /**
+   * 提交 OpenCode v2 交互表单回复（服务端确认成功才出队，失败保留卡片并展示内联错误）
+   */
+  public async replyActiveForm(itemId: string, answer: Record<string, string>): Promise<boolean> {
+    const client: LanOpenCodeClient | undefined = this.activeClient;
+    if (client === undefined) {
+      return false;
+    }
+    const ok: boolean = await this.permissionQueue.submitFormReply(
+      itemId,
+      answer,
+      async (sid: string, fid: string, ans: Record<string, string>): Promise<void> => {
+        await client.replyForm(sid, fid, ans);
+      }
+    );
+    this.syncPendingPermissionMirror();
+    return ok;
+  }
+
+  /**
+   * 提交旧版工具权限审批决策（服务端确认成功才出队，失败保留卡片并展示内联错误）
+   */
+  public async replyActivePermission(
+    itemId: string,
+    decision: PermissionDecision,
+    message?: string
+  ): Promise<boolean> {
+    const client: LanOpenCodeClient | undefined = this.activeClient;
+    if (client === undefined) {
+      return false;
+    }
+    const ok: boolean = await this.permissionQueue.submitPermissionReply(
+      itemId,
+      decision,
+      message,
+      async (reqId: string, reply: PermissionDecision, msg?: string): Promise<void> => {
+        await client.replyPermission(reqId, reply, msg);
+      }
+    );
+    this.syncPendingPermissionMirror();
+    return ok;
+  }
+
+  /**
+   * 立即刷出 33ms 合帧器中待投递的流式增量
+   */
+  public flushPendingDeltas(): void {
+    this.deltaBatcher.flushNow();
+  }
+
+  /**
+   * 主动向状态中枢投递一条归一化 SSE 事件（供实时连接回调与单元测试复用）
+   */
+  public handleSseEvent(event: NormalizedSseEvent): void {
+    this.handleRealtimeSseEvent(event);
   }
 
   /**
@@ -552,6 +799,9 @@ export class AppSessionHost {
     this.hostConnectionEpoch++;
     this.sessionLoadEpoch++;
     this.clearReconcileTimer();
+    this.deltaBatcher.clear();
+    this.markdownEngine.reset();
+    this.permissionQueue.clear();
 
     if (this.activeClient !== undefined) {
       this.activeClient.dispose();
@@ -563,6 +813,14 @@ export class AppSessionHost {
     this.sessions = [];
     this.sessionRunStates = {};
     this.activeSessionId = '';
+    this.activeSessionTitle = '';
+    this.activeSessionDirectory = '';
+    this.activeSessionError = '';
+    this.loadingMessages = false;
+    this.sendingPrompt = false;
+    this.stoppingSession = false;
+    this.activeStepAgent = '';
+    this.activeStepModel = '';
     this.pendingPermissions = [];
     this.pendingPermissionCount = 0;
     this.sessionListError = '';
@@ -671,6 +929,9 @@ export class AppSessionHost {
 
     this.activeClient = client;
     this.activeProfile = profile;
+    this.deltaBatcher.clear();
+    this.markdownEngine.reset();
+    this.permissionQueue.clear();
     this.sessions = [];
     this.sessionRunStates = {};
     this.pendingPermissions = [];
@@ -757,47 +1018,136 @@ export class AppSessionHost {
   }
 
   private async performReconcileSnapshot(client: LanOpenCodeClient, epoch: number): Promise<void> {
+    const activeSidAtStart: string = this.activeSessionId;
+    const activeLoadEpochAtStart: number = this.sessionLoadEpoch;
+
     const sessionsTask: Promise<SessionDto[]> = client.listSessions();
+
+    // OpenCode v2 已废弃 GET /api/session/status（返回 400）与 GET /api/permission（返回 404），
+    // 对账遇到 400/404 必须静默跳过，绝不报错或阻断当前会话消息水合。
+    let legacyPermissionSupported: boolean = true;
     const statusTask: Promise<Record<string, SessionStatusDto>> = client
       .getSessionStatuses()
-      .catch((): Record<string, SessionStatusDto> => {
+      .catch((err: Object): Record<string, SessionStatusDto> => {
+        if (err instanceof OpenCodeHttpError && (err.statusCode === 400 || err.statusCode === 404)) {
+          const empty: Record<string, SessionStatusDto> = {};
+          return empty;
+        }
         const empty: Record<string, SessionStatusDto> = {};
         return empty;
       });
+
     const permissionsTask: Promise<PermissionRequestDto[]> = client
       .listPendingPermissions()
-      .catch((): PermissionRequestDto[] => {
+      .catch((err: Object): PermissionRequestDto[] => {
+        if (err instanceof OpenCodeHttpError && (err.statusCode === 400 || err.statusCode === 404)) {
+          legacyPermissionSupported = false;
+        }
         return [];
       });
 
-    const results: [SessionDto[], Record<string, SessionStatusDto>, PermissionRequestDto[]] =
-      await Promise.all([sessionsTask, statusTask, permissionsTask]);
+    const messagesTask: Promise<SessionMessagesResultDto | undefined> =
+      activeSidAtStart.length > 0
+        ? client.getSessionMessagesWithMeta(activeSidAtStart).catch((): SessionMessagesResultDto | undefined => {
+            return undefined;
+          })
+        : Promise.resolve(undefined);
+
+    const results: [
+      SessionDto[],
+      Record<string, SessionStatusDto>,
+      PermissionRequestDto[],
+      SessionMessagesResultDto | undefined
+    ] = await Promise.all([sessionsTask, statusTask, permissionsTask, messagesTask]);
 
     if (epoch !== this.hostConnectionEpoch) {
       return;
     }
 
-    this.sessions = results[0];
+    const sessionList: SessionDto[] = results[0];
+    this.sessions = sessionList;
 
+    // 优先依据 GET /api/session 的 time.busy / time.idle 推导会话运行态，再用旧版 /session/status 叠加覆盖
     const nextStates: Record<string, SessionRunState> = {};
+    for (let i: number = 0; i < sessionList.length; i++) {
+      const s: SessionDto = sessionList[i];
+      nextStates[s.id] = LanOpenCodeClient.deriveSessionRunState(s);
+    }
+
     const statusMap: Record<string, SessionStatusDto> = results[1];
-    const keys: string[] = Object.keys(statusMap);
-    for (let i: number = 0; i < keys.length; i++) {
-      const sid: string = keys[i];
+    const statusKeys: string[] = Object.keys(statusMap);
+    for (let i: number = 0; i < statusKeys.length; i++) {
+      const sid: string = statusKeys[i];
       const item: SessionStatusDto | undefined = statusMap[sid];
       if (item !== undefined && (item.type === 'idle' || item.type === 'busy' || item.type === 'retry')) {
         nextStates[sid] = item.type;
       }
     }
+
+    // 同步历史消息水合（严格校验 sessionLoadEpoch 防串台）
+    const messageResult: SessionMessagesResultDto | undefined = results[3];
+    if (
+      messageResult !== undefined &&
+      activeSidAtStart.length > 0 &&
+      this.activeSessionId === activeSidAtStart &&
+      this.isCurrentSessionLoadEpoch(activeLoadEpochAtStart)
+    ) {
+      this.deltaBatcher.clear();
+      this.markdownEngine.hydrateFromMessages(messageResult.messages);
+      if (messageResult.endedWithIdle) {
+        nextStates[activeSidAtStart] = 'idle';
+      }
+    }
+
     this.sessionRunStates = nextStates;
 
-    this.pendingPermissions = results[2];
-    this.pendingPermissionCount = results[2].length;
+    if (legacyPermissionSupported) {
+      this.permissionQueue.syncLegacyPermissions(results[2]);
+      this.syncPendingPermissionMirror();
+    }
   }
 
   private handleRealtimeSseEvent(event: NormalizedSseEvent): void {
+    // 1. 高频流式增量进入 33ms DeltaBatcher，不立即触发引擎重排
+    if (
+      event.kind === 'session.reasoning.delta' ||
+      event.kind === 'session.text.delta' ||
+      event.kind === 'message.text.delta'
+    ) {
+      if (
+        this.isEventForActiveSession(event.sessionId) &&
+        event.messageId !== undefined &&
+        event.messageId.length > 0 &&
+        event.deltaText !== undefined &&
+        event.deltaText.length > 0
+      ) {
+        const streamKind: DeltaStreamKind =
+          (event.kind === 'session.reasoning.delta' || event.field === 'reasoning') ? 'reasoning' : 'text';
+        const ordinal: number = event.partOrdinal ?? 0;
+        this.deltaBatcher.enqueue(
+          event.sessionId ?? this.activeSessionId,
+          event.messageId,
+          streamKind,
+          ordinal,
+          event.deltaText,
+          event.partId
+        );
+      }
+      this.notifyExternalSubscribers(event);
+      return;
+    }
+
+    // 2. 所有控制事件到达前强制 flushNow()，保证“文本说明先于工具卡、审批卡与结束态”的因果顺序
+    if (AppSessionHost.shouldFlushDeltasBeforeEvent(event.kind)) {
+      this.deltaBatcher.flushNow();
+    }
+
     if (event.kind === 'session.updated' && event.session !== undefined) {
       this.upsertSessionIntoList(event.session);
+      const derivedState: SessionRunState = LanOpenCodeClient.deriveSessionRunState(event.session);
+      if (event.session.time?.busy !== undefined || event.session.time?.idle !== undefined) {
+        this.setSessionRunState(event.session.id, derivedState);
+      }
     } else if (event.kind === 'session.deleted' && event.sessionId !== undefined) {
       const targetId: string = event.sessionId;
       const filtered: SessionDto[] = [];
@@ -812,47 +1162,170 @@ export class AppSessionHost {
       event.sessionId !== undefined &&
       event.sessionStatus !== undefined
     ) {
-      const nextMap: Record<string, SessionRunState> = {};
-      const existingKeys: string[] = Object.keys(this.sessionRunStates);
-      for (let i: number = 0; i < existingKeys.length; i++) {
-        const k: string = existingKeys[i];
-        nextMap[k] = this.sessionRunStates[k];
+      this.setSessionRunState(event.sessionId, event.sessionStatus.type);
+      if (event.sessionStatus.type === 'idle' && event.sessionId === this.activeSessionId) {
+        this.markdownEngine.finalizeAllOpenStreams();
       }
-      nextMap[event.sessionId] = event.sessionStatus.type;
-      this.sessionRunStates = nextMap;
+    } else if (event.kind === 'session.inbox.enqueued') {
+      if (
+        this.isEventForActiveSession(event.sessionId) &&
+        event.inboxId !== undefined &&
+        event.inboxId.length > 0 &&
+        event.inboxText !== undefined
+      ) {
+        this.markdownEngine.reconcileInboxUserMessage(event.inboxId, event.inboxText);
+      }
+    } else if (event.kind === 'session.step.started') {
+      if (this.isEventForActiveSession(event.sessionId)) {
+        if (event.agent !== undefined) {
+          this.activeStepAgent = event.agent;
+        }
+        if (event.model !== undefined) {
+          this.activeStepModel = event.model;
+        }
+      }
+    } else if (event.kind === 'session.step.ended') {
+      if (this.isEventForActiveSession(event.sessionId)) {
+        if (event.agent !== undefined) {
+          this.activeStepAgent = event.agent;
+        }
+        if (event.model !== undefined) {
+          this.activeStepModel = event.model;
+        }
+      }
+    } else if (event.kind === 'session.reasoning.started') {
+      if (this.isEventForActiveSession(event.sessionId) && event.messageId !== undefined) {
+        this.markdownEngine.startReasoning(event.messageId, event.partOrdinal ?? 0);
+      }
+    } else if (event.kind === 'session.reasoning.ended') {
+      if (this.isEventForActiveSession(event.sessionId) && event.messageId !== undefined) {
+        this.markdownEngine.endReasoning(event.messageId, event.partOrdinal ?? 0, event.finalText);
+      }
+    } else if (event.kind === 'session.text.started') {
+      if (this.isEventForActiveSession(event.sessionId) && event.messageId !== undefined) {
+        this.markdownEngine.startText(event.messageId, event.partOrdinal ?? 0);
+      }
+    } else if (event.kind === 'session.text.ended') {
+      if (this.isEventForActiveSession(event.sessionId) && event.messageId !== undefined) {
+        this.markdownEngine.endText(event.messageId, event.partOrdinal ?? 0, event.finalText);
+      }
+    } else if (event.kind === 'session.tool.updated' && event.part !== undefined) {
+      if (this.isEventForActiveSession(event.sessionId ?? event.part.sessionID)) {
+        this.markdownEngine.upsertToolFromPart(event.part);
+      }
+    } else if (event.kind === 'message.part.updated' && event.part !== undefined) {
+      if (event.part.type === 'tool' && this.isEventForActiveSession(event.sessionId ?? event.part.sessionID)) {
+        this.markdownEngine.upsertToolFromPart(event.part);
+      }
+    } else if (event.kind === 'form.created' && event.formRequest !== undefined) {
+      this.permissionQueue.enqueueForm(event.formRequest);
+      this.syncPendingPermissionMirror();
+    } else if (event.kind === 'form.replied' && event.formId !== undefined) {
+      this.permissionQueue.removeById(event.formId);
+      this.syncPendingPermissionMirror();
     } else if (event.kind === 'permission.asked' && event.permissionRequest !== undefined) {
-      const incoming: PermissionRequestDto = event.permissionRequest;
-      const nextPerms: PermissionRequestDto[] = [];
-      let replaced: boolean = false;
-      for (let i: number = 0; i < this.pendingPermissions.length; i++) {
-        if (this.pendingPermissions[i].id === incoming.id) {
-          nextPerms.push(incoming);
-          replaced = true;
-        } else {
-          nextPerms.push(this.pendingPermissions[i]);
-        }
-      }
-      if (!replaced) {
-        nextPerms.push(incoming);
-      }
-      this.pendingPermissions = nextPerms;
-      this.pendingPermissionCount = nextPerms.length;
+      this.permissionQueue.enqueuePermission(event.permissionRequest);
+      this.syncPendingPermissionMirror();
     } else if (event.kind === 'permission.replied' && event.permissionRequestId !== undefined) {
-      const targetReqId: string = event.permissionRequestId;
-      const remaining: PermissionRequestDto[] = [];
-      for (let i: number = 0; i < this.pendingPermissions.length; i++) {
-        if (this.pendingPermissions[i].id !== targetReqId) {
-          remaining.push(this.pendingPermissions[i]);
-        }
+      this.permissionQueue.removeById(event.permissionRequestId);
+      this.syncPendingPermissionMirror();
+    } else if (event.kind === 'session.error' && event.error !== undefined) {
+      if (this.isEventForActiveSession(event.sessionId)) {
+        this.activeSessionError = event.error.message ?? event.error.data?.message ?? event.error.name;
       }
-      this.pendingPermissions = remaining;
-      this.pendingPermissionCount = remaining.length;
     }
 
-    // 分发给外部订阅者（如 Phase 3 ChatPage / DeltaBatcher / PermissionQueueStore）
+    this.notifyExternalSubscribers(event);
+  }
+
+  private applyBatchedDeltas(chunks: BatchedDeltaChunk[]): void {
+    for (let i: number = 0; i < chunks.length; i++) {
+      const chunk: BatchedDeltaChunk = chunks[i];
+      if (!this.isEventForActiveSession(chunk.sessionId)) {
+        continue;
+      }
+      if (chunk.kind === 'reasoning') {
+        this.markdownEngine.appendReasoningDelta(chunk.messageId, chunk.ordinal, chunk.deltaText);
+      } else {
+        this.markdownEngine.appendTextDelta(chunk.messageId, chunk.ordinal, chunk.deltaText);
+      }
+    }
+  }
+
+  private notifyExternalSubscribers(event: NormalizedSseEvent): void {
     this.externalEventSubscribers.forEach((subscriber: (ev: NormalizedSseEvent) => void): void => {
       subscriber(event);
     });
+  }
+
+  private isEventForActiveSession(sessionId?: string): boolean {
+    if (this.activeSessionId.length === 0) {
+      return false;
+    }
+    if (sessionId === undefined || sessionId.length === 0) {
+      return true;
+    }
+    return sessionId === this.activeSessionId;
+  }
+
+  private setSessionRunState(sessionId: string, state: SessionRunState): void {
+    const nextMap: Record<string, SessionRunState> = {};
+    const existingKeys: string[] = Object.keys(this.sessionRunStates);
+    for (let i: number = 0; i < existingKeys.length; i++) {
+      const k: string = existingKeys[i];
+      nextMap[k] = this.sessionRunStates[k];
+    }
+    nextMap[sessionId] = state;
+    this.sessionRunStates = nextMap;
+  }
+
+  private syncPendingPermissionMirror(): void {
+    const mirror: PermissionRequestDto[] = this.permissionQueue.toLegacyPermissionList();
+    this.pendingPermissions = mirror;
+    this.pendingPermissionCount = this.permissionQueue.totalCount;
+  }
+
+  private generateClientMessageId(): string {
+    this.optimisticMessageSeq++;
+    return `msg_${Date.now()}_${this.optimisticMessageSeq}`;
+  }
+
+  private resolveKnownSessionTitle(sessionId: string): string {
+    for (let i: number = 0; i < this.sessions.length; i++) {
+      if (this.sessions[i].id === sessionId) {
+        return this.sessions[i].title;
+      }
+    }
+    return '';
+  }
+
+  private resolveKnownSessionDirectory(sessionId: string): string {
+    for (let i: number = 0; i < this.sessions.length; i++) {
+      if (this.sessions[i].id === sessionId) {
+        return this.sessions[i].location?.directory ?? this.sessions[i].directory ?? '';
+      }
+    }
+    return '';
+  }
+
+  private static shouldFlushDeltasBeforeEvent(kind: string): boolean {
+    return (
+      kind === 'session.reasoning.started' ||
+      kind === 'session.reasoning.ended' ||
+      kind === 'session.text.started' ||
+      kind === 'session.text.ended' ||
+      kind === 'session.tool.updated' ||
+      kind === 'message.part.updated' ||
+      kind === 'form.created' ||
+      kind === 'form.replied' ||
+      kind === 'permission.asked' ||
+      kind === 'permission.replied' ||
+      kind === 'session.step.started' ||
+      kind === 'session.step.ended' ||
+      kind === 'session.status' ||
+      kind === 'session.inbox.enqueued' ||
+      kind === 'session.error'
+    );
   }
 
   private upsertSessionIntoList(incoming: SessionDto): void {
