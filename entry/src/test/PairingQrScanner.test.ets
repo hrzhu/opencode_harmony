@@ -112,10 +112,7 @@ export default function pairingQrScannerTest(): void {
       const creds1: ServerCredential[] = AppSessionHost.parseExchangedCredentials({
         statusCode: 200,
         contentType: 'application/json',
-        bodyText: JSON.stringify({
-          token: 'sess_tok_abc123',
-          user: { username: 'opencode' }
-        }),
+        bodyText: '{"token":"sess_tok_abc123","user":{"username":"opencode"}}',
         rttMs: 12
       });
       expect(creds1.length).assertEqual(2);
@@ -128,9 +125,7 @@ export default function pairingQrScannerTest(): void {
       const creds2: ServerCredential[] = AppSessionHost.parseExchangedCredentials({
         statusCode: 200,
         contentType: 'application/json',
-        bodyText: JSON.stringify({
-          data: { sessionToken: 'nested_tok_99', scheme: 'bearer' }
-        }),
+        bodyText: '{"data":{"sessionToken":"nested_tok_99","scheme":"bearer"}}',
         rttMs: 8
       });
       expect(creds2.length).assertEqual(2);
@@ -147,21 +142,16 @@ export default function pairingQrScannerTest(): void {
     });
 
     it('unwraps_wrapped_create_session_responses_without_undefined_id', 0, () => {
-      const wrappedData: SessionDto = LanOpenCodeClient.unwrapCreatedSession({
-        data: {
-          id: 'ses_wrapped_001',
-          title: '',
-          time: { created: 1000, updated: 1000 }
-        }
-      });
+      const wrappedPayload: Object = JSON.parse(
+        '{"data":{"id":"ses_wrapped_001","title":"","time":{"created":1000,"updated":1000}}}'
+      ) as Object;
+      const wrappedData: SessionDto = LanOpenCodeClient.unwrapCreatedSession(wrappedPayload);
       expect(wrappedData.id).assertEqual('ses_wrapped_001');
 
-      const directSession: SessionDto = LanOpenCodeClient.unwrapCreatedSession({
-        id: 'ses_direct_002',
-        title: 'Direct Title',
-        location: { directory: '/repo/demo' },
-        time: { created: 2000, updated: 2000 }
-      });
+      const directPayload: Object = JSON.parse(
+        '{"id":"ses_direct_002","title":"Direct Title","location":{"directory":"/repo/demo"},"time":{"created":2000,"updated":2000}}'
+      ) as Object;
+      const directSession: SessionDto = LanOpenCodeClient.unwrapCreatedSession(directPayload);
       expect(directSession.id).assertEqual('ses_direct_002');
       expect(directSession.directory).assertEqual('/repo/demo');
     });
