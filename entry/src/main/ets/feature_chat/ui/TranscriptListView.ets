@@ -16,6 +16,7 @@ export struct TranscriptListView {
   @Param @Require engine: IncrementalMarkdownEngine;
   @Param loadingMessages: boolean = false;
   @Param sessionDirectory: string = '';
+  @Param sessionLoadEpoch: number = 0;
 
   @Local stickToBottom: boolean = true;
   @Local showJumpToBottom: boolean = false;
@@ -29,6 +30,7 @@ export struct TranscriptListView {
   private isProgrammaticSmoothScrolling: boolean = false;
   private pendingBottomAlign: boolean = false;
   private settleBottomTimerId: number = -1;
+  private lateSettleBottomTimerId: number = -1;
   private lastListHeight: number = 0;
 
   aboutToAppear(): void {
@@ -50,6 +52,40 @@ export struct TranscriptListView {
     }
   }
 
+  @Monitor('sessionLoadEpoch')
+  onSessionLoadEpochChanged(): void {
+    this.stickToBottom = true;
+    this.showJumpToBottom = false;
+    this.isUserScrolling = false;
+    this.isProgrammaticSmoothScrolling = false;
+    this.lastListHeight = 0;
+    this.clearSettleBottomTimer();
+
+    const count: number = this.engine.blocks.length;
+    this.lastObservedBlockCount = count;
+    if (count > 0) {
+      this.pendingBottomAlign = true;
+      if (this.isListAttached) {
+        this.scheduleInitialBottomSettle();
+      }
+    } else {
+      this.pendingBottomAlign = true;
+    }
+  }
+
+  @Monitor('loadingMessages')
+  onLoadingMessagesChanged(): void {
+    if (!this.loadingMessages && this.stickToBottom && !this.isUserScrolling) {
+      const count: number = this.engine.blocks.length;
+      if (count > 0) {
+        this.pendingBottomAlign = true;
+        if (this.isListAttached) {
+          this.scheduleInitialBottomSettle();
+        }
+      }
+    }
+  }
+
   @Monitor('engine.anchorBottomTick')
   onEngineAnchorBottomTick(): void {
     const count: number = this.engine.blocks.length;
@@ -67,8 +103,7 @@ export struct TranscriptListView {
 
     this.pendingBottomAlign = true;
     if (this.isListAttached) {
-      this.scrollToBottomImmediate(count, true);
-      this.scheduleBottomSettle();
+      this.scheduleInitialBottomSettle();
     }
   }
 
@@ -90,9 +125,13 @@ export struct TranscriptListView {
     this.lastObservedBlockCount = count;
 
     if (this.stickToBottom && !this.isProgrammaticSmoothScrolling && !this.isUserScrolling) {
-      this.scrollToBottomImmediate(count, grewOrReset);
-      if (grewOrReset && this.isListAttached) {
-        this.scheduleBottomSettle();
+      if (this.isListAttached) {
+        this.scrollToBottomImmediate(count);
+        if (grewOrReset) {
+          this.scheduleBottomSettle();
+        }
+      } else {
+        this.pendingBottomAlign = true;
       }
     }
   }
@@ -102,9 +141,13 @@ export struct TranscriptListView {
       clearTimeout(this.settleBottomTimerId);
       this.settleBottomTimerId = -1;
     }
+    if (this.lateSettleBottomTimerId >= 0) {
+      clearTimeout(this.lateSettleBottomTimerId);
+      this.lateSettleBottomTimerId = -1;
+    }
   }
 
-  private scheduleBottomSettle(): void {
+  private scheduleInitialBottomSettle(): void {
     this.clearSettleBottomTimer();
     this.settleBottomTimerId = setTimeout((): void => {
       this.settleBottomTimerId = -1;
@@ -113,12 +156,39 @@ export struct TranscriptListView {
       }
       const count: number = this.engine.blocks.length;
       if (count > 0) {
-        this.scrollToBottomImmediate(count, true);
+        this.scrollToBottomImmediate(count);
+      }
+    }, 24);
+    this.lateSettleBottomTimerId = setTimeout((): void => {
+      this.lateSettleBottomTimerId = -1;
+      if (!this.stickToBottom || this.isUserScrolling || this.isProgrammaticSmoothScrolling || !this.isListAttached) {
+        return;
+      }
+      const count: number = this.engine.blocks.length;
+      if (count > 0) {
+        this.scrollToBottomImmediate(count);
+      }
+    }, 120);
+  }
+
+  private scheduleBottomSettle(): void {
+    if (this.settleBottomTimerId >= 0) {
+      clearTimeout(this.settleBottomTimerId);
+      this.settleBottomTimerId = -1;
+    }
+    this.settleBottomTimerId = setTimeout((): void => {
+      this.settleBottomTimerId = -1;
+      if (!this.stickToBottom || this.isUserScrolling || this.isProgrammaticSmoothScrolling || !this.isListAttached) {
+        return;
+      }
+      const count: number = this.engine.blocks.length;
+      if (count > 0) {
+        this.scrollToBottomImmediate(count);
       }
     }, 48);
   }
 
-  private scrollToBottomImmediate(totalCount: number, indexChanged: boolean): void {
+  private scrollToBottomImmediate(totalCount: number): void {
     if (totalCount <= 0) {
       return;
     }
@@ -127,13 +197,11 @@ export struct TranscriptListView {
       return;
     }
     try {
-      if (indexChanged) {
-        this.listScroller.scrollToIndex(totalCount - 1, false, ScrollAlign.END);
-      }
-      this.listScroller.scrollEdge(Edge.Bottom);
+      // 严格仅调用无动画 scrollToIndex(..., ScrollAlign.END)，避免同帧紧接 scrollEdge(Edge.Bottom) 覆盖目标或触发未测量列表跳顶
+      this.listScroller.scrollToIndex(totalCount - 1, false, ScrollAlign.END);
       this.pendingBottomAlign = false;
     } catch {
-      // 列表尚未完成绑定时记录待贴底标记，待 onAttach/onAppear 接力执行
+      // 列表尚未完成绑定时记录待贴底标记，待 onAreaChange / 延迟校准接力执行
       this.pendingBottomAlign = true;
     }
   }
@@ -150,7 +218,7 @@ export struct TranscriptListView {
 
     if (this.isAtListBottomSafe()) {
       this.isProgrammaticSmoothScrolling = false;
-      this.scrollToBottomImmediate(count, false);
+      this.scrollToBottomImmediate(count);
       return;
     }
 
@@ -300,32 +368,37 @@ export struct TranscriptListView {
           this.isListAttached = true;
           const count: number = this.engine.blocks.length;
           if (count > 0 && (this.stickToBottom || this.pendingBottomAlign)) {
-            this.scrollToBottomImmediate(count, true);
+            this.pendingBottomAlign = true;
           }
         })
         .onAppear(() => {
           const count: number = this.engine.blocks.length;
           if (count > 0 && this.stickToBottom && !this.isUserScrolling && !this.isProgrammaticSmoothScrolling) {
-            this.scrollToBottomImmediate(count, true);
-            this.scheduleBottomSettle();
+            this.scheduleInitialBottomSettle();
           }
         })
         .onDetach(() => {
           this.isListAttached = false;
+          this.lastListHeight = 0;
           this.clearSettleBottomTimer();
         })
         .onAreaChange((_oldValue: Area, newValue: Area) => {
           const nextHeight: number = typeof newValue.height === 'number' ? newValue.height : 0;
           const heightChanged: boolean = nextHeight > 0 && nextHeight !== this.lastListHeight;
           this.lastListHeight = nextHeight;
+          const shouldAlign: boolean = (heightChanged || this.pendingBottomAlign) && nextHeight > 0;
           if (
-            heightChanged &&
+            shouldAlign &&
             this.stickToBottom &&
             !this.isUserScrolling &&
             !this.isProgrammaticSmoothScrolling &&
             this.engine.blocks.length > 0
           ) {
-            this.scrollToBottomImmediate(this.engine.blocks.length, false);
+            const wasPending: boolean = this.pendingBottomAlign;
+            this.scrollToBottomImmediate(this.engine.blocks.length);
+            if (wasPending) {
+              this.scheduleInitialBottomSettle();
+            }
           }
         })
         .onWillScroll((scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource) => {
@@ -339,6 +412,7 @@ export struct TranscriptListView {
           if (isUserInitiated) {
             this.isUserScrolling = true;
             this.isProgrammaticSmoothScrolling = false;
+            this.pendingBottomAlign = false;
             this.clearSettleBottomTimer();
             // 用户向上翻看历史（内容向下偏移，scrollOffset < 0）立即解锁贴底，哪怕仍在超长末块内
             if (scrollOffset < -3 && this.stickToBottom) {

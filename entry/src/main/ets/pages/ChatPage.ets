@@ -558,7 +558,8 @@ export struct ChatPage {
           TranscriptListView({
             engine: appSessionHost.markdownEngine,
             loadingMessages: appSessionHost.loadingMessages,
-            sessionDirectory: this.sessionDirectory
+            sessionDirectory: this.sessionDirectory,
+            sessionLoadEpoch: appSessionHost.sessionLoadEpoch
           })
         }
         .width('100%')
